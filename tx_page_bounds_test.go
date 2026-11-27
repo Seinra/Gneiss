@@ -73,14 +73,23 @@ func TestTxPageBoundsCheck(t *testing.T) {
 		tx, err := db.Begin(true)
 		require.NoError(t, err)
 		defer tx.Rollback()
-		mustPanicAboveHighWaterMark(t, 268435456, 6, func() {
-			b := tx.Bucket([]byte("auth"))
-			require.NotNil(t, b)
-			require.NoError(t, b.Put([]byte("repro"), []byte("v")))
-			// The panic surfaces during Commit, when the spill frees the
-			// page the inline bucket's bogus id points at.
-			require.NoError(t, tx.Commit())
-		})
+		// Guard order: the inline-bucket Verify assertion (bbf2a10,
+		// active under BBOLT_VERIFY=all|assert as in CI) fires before
+		// the Tx.page high-water guard, since node() validates the
+		// inline root id before dereferencing any page. In production
+		// (verifications off) the same input dies in Tx.page with
+		// "pgid (268435456) above high water mark (6)". Either way
+		// the corruption is rejected loudly, never silently adopted.
+		require.PanicsWithValue(t,
+			"assertion failed: The page ID (268435456) isn't 0 for an inline bucket",
+			func() {
+				b := tx.Bucket([]byte("auth"))
+				require.NotNil(t, b)
+				require.NoError(t, b.Put([]byte("repro"), []byte("v")))
+				// The panic surfaces during Commit, when the spill frees the
+				// page the inline bucket's bogus id points at.
+				require.NoError(t, tx.Commit())
+			})
 	})
 
 	t.Run("BoundaryIdsOnFreshDB", func(t *testing.T) {
