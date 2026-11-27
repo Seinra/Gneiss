@@ -49,6 +49,6 @@ func TestValidateFreelistRejectsDuplicateEntries(t *testing.T) {
 	// A fresh database has meta pages 0/1, freelist page 2 and root
 	// page 3, so 2 is a plausible free page id below the high-water
 	// mark; listing it twice is the corruption under test.
-	db.freelist.Init(common.Pgids{2, 2})
+	db.freelist.InitFromPageIds(common.Pgids{2, 2})
 	require.EqualError(t, db.validateFreelist(), "freelist contains duplicate page id 2")
 }

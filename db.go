@@ -448,7 +448,7 @@ func (db *DB) loadFreelist() error {
 				db.freelistLoadErr = err
 				return
 			}
-			db.freelist.Init(ids)
+			db.freelist.InitFromPageIds(ids)
 		} else {
 			// Read free list from freelist page.
 			db.freelist.Read(db.page(db.meta().Freelist()))
@@ -469,8 +469,7 @@ func (db *DB) loadFreelist() error {
 // "invalid page allocation: 0" or "page N already freed" (see #1319).
 func (db *DB) validateFreelist() error {
 	highWaterMark := db.meta().Pgid()
-	ids := make([]common.Pgid, db.freelist.Count())
-	db.freelist.Copyall(ids)
+	ids := db.freelist.FreeAndPendingPages()
 	seen := make(map[common.Pgid]struct{}, len(ids))
 	for _, id := range ids {
 		if id <= 1 {
