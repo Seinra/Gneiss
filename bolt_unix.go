@@ -3,7 +3,6 @@
 package bbolt
 
 import (
-	"fmt"
 	"syscall"
 	"time"
 	"unsafe"
@@ -59,18 +58,20 @@ func mmap(db *DB, sz int) error {
 		return err
 	}
 
-	// Advise the kernel that the mmap is accessed randomly.
-	err = unix.Madvise(b, syscall.MADV_RANDOM)
-	if err != nil && err != syscall.ENOSYS {
-		// Ignore not implemented error in kernel because it still works.
-		return fmt.Errorf("madvise: %s", err)
-	}
-
 	// Save the original byte slice and convert to a byte array pointer.
 	db.dataref = b
 	db.data = (*[common.MaxMapSize]byte)(unsafe.Pointer(&b[0]))
 	db.datasz = sz
 	return nil
+}
+
+// prefetchSupported is whether madviseWillNeed has an effect.
+const prefetchSupported = true
+
+// madviseWillNeed advises the kernel that the given part of the mmap is
+// going to be accessed soon. It is only a hint, so a failure is ignored.
+func madviseWillNeed(b []byte) {
+	_ = unix.Madvise(b, syscall.MADV_WILLNEED)
 }
 
 // munmap unmaps a DB's data file from memory.
