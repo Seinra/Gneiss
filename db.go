@@ -312,22 +312,15 @@ func Open(path string, mode os.FileMode, options *Options) (db *DB, err error) {
 
 	// R1 WAL sidecar (S1): replay WAL-committed transactions newer than the
 	// durable meta before the freelist loads, then open the append handle.
-	// Read-only handles skip both: replay needs write access.
+	// Read-only handles skip both: replay needs write access. Same-process
+	// concurrent opens of one file serialize on the per-path WAL lock;
+	// cross-process opens are already serialized by flock.
 	if !db.readOnly {
-		if err = db.recoverWAL(); err != nil {
-			_ = db.close()
-			lg.Errorf("failed to replay WAL for db file (%s): %v", path, err)
-			return nil, err
-		}
-		syncWAL := !db.NoSync || common.IgnoreNoSync
-		var writer *wal.Writer
-		if writer, err = wal.OpenWriter(db.walPath(), db.pageSize, syncWAL, db.openFile); err != nil {
+		if err = db.openWAL(); err != nil {
 			_ = db.close()
 			lg.Errorf("failed to open WAL for db file (%s): %v", path, err)
 			return nil, err
 		}
-		db.wal = writer
-		db.wal.MarkSafeUpTo(uint64(db.meta().Txid()))
 	}
 
 	if db.PreLoadFreelist {
@@ -521,6 +514,46 @@ const walFileSuffix = ".wal"
 // walPath returns the filesystem path of the WAL sidecar.
 func (db *DB) walPath() string {
 	return db.path + walFileSuffix
+}
+
+// walPathLocks serializes the WAL lifecycle (recover → open → close →
+// remove) across same-process handles of one database file. Cross-process
+// opens are already serialized by flock; same-process concurrent opens are
+// not, and the sidecar file has no kernel lock of its own (Windows fails
+// the second open/remove outright). Entries are never removed: distinct
+// database paths per process are bounded.
+var walPathLocksMu sync.Mutex
+var walPathLocks = make(map[string]*sync.Mutex)
+
+func lockWALPath(path string) func() {
+	walPathLocksMu.Lock()
+	mu, ok := walPathLocks[path]
+	if !ok {
+		mu = &sync.Mutex{}
+		walPathLocks[path] = mu
+	}
+	walPathLocksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+// openWAL replays WAL-committed transactions newer than the durable meta
+// and opens the append handle. Lock order is always database locks → path
+// lock (see close), never the reverse, so this must not run under db locks.
+func (db *DB) openWAL() error {
+	unlock := lockWALPath(db.path)
+	defer unlock()
+	if err := db.recoverWAL(); err != nil {
+		return err
+	}
+	syncWAL := !db.NoSync || common.IgnoreNoSync
+	writer, err := wal.OpenWriter(db.walPath(), db.pageSize, syncWAL, db.openFile)
+	if err != nil {
+		return err
+	}
+	db.wal = writer
+	db.wal.MarkSafeUpTo(uint64(db.meta().Txid()))
+	return nil
 }
 
 // recoverWAL replays WAL-committed transactions newer than the durable
@@ -919,16 +952,22 @@ func (db *DB) close() error {
 	// later offline surgery or reopen never replays stale commits. Crash
 	// residue (no clean close) keeps the WAL for replay on next open.
 	// Read-only handles never replay, so their WAL (if any) stays put.
-	if db.wal != nil {
-		if err := db.wal.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("wal close: %w", err))
+	// The per-path lock serializes against concurrent same-process opens.
+	walPath := db.path
+	if db.wal != nil || !db.readOnly {
+		unlockWAL := lockWALPath(walPath)
+		if db.wal != nil {
+			if err := db.wal.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("wal close: %w", err))
+			}
+			db.wal = nil
 		}
-		db.wal = nil
-	}
-	if !db.readOnly {
-		if err := os.Remove(db.walPath()); err != nil && !os.IsNotExist(err) {
-			errs = append(errs, fmt.Errorf("wal remove: %w", err))
+		if !db.readOnly {
+			if err := os.Remove(db.walPath()); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, fmt.Errorf("wal remove: %w", err))
+			}
 		}
+		unlockWAL()
 	}
 
 	db.path = ""
