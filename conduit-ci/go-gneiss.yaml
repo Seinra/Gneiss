@@ -1,0 +1,9 @@
+# Leg A host-only: mmap y shims exigen host.
+commands:
+  # probe via version, no env (env miente sin GOPATH)
+  - {command: "go version"}
+  # suite full: ambas freelists + internal + cmd
+  - {command: "make test"}
+# No-gos: nada de sudo ni dmflakey aca.
+# Pins: toolchain en .go-version y go.mod.
+# Nota: -count=1 si el worktree se reutiliza.

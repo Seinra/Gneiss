@@ -1,0 +1,9 @@
+# Conduit store manifest — Gneiss (R-STORE, dialecto gitignore-lite).
+# Regla: cada glob acá también está en .gitignore (misma migración).
+# El manifest nombra paths, nunca contiene bytes.
+GNEISS_LOOP.md
+.loop-modules/**
+VISION.md
+odd/**
+loop-config.yaml
+*.log

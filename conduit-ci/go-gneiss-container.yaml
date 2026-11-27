@@ -1,0 +1,7 @@
+# Leg B containerized (default): lane Go container-side.
+image: default
+commands:
+  - {command: "go version"}
+  - {command: "go test ./internal/... -count=1"}
+# Pins: toolchain en .go-version y go.mod.
+# Nota: leg liviano; el full va en Leg A host.

@@ -9,4 +9,16 @@ cover-*.out
 /bbolt
 /cmd/bbolt/bbolt
 .DS_Store
+# Gneiss loop artifacts (Rule 15: manifest-tracked ⇒ gitignored; manifest itself never ignored)
+/GNEISS_LOOP.md
+/.loop-modules/
+/VISION.md
+/odd/
+/loop-config.yaml
+/.conduit-pool/
+*.log
+# Caches e indices locales: nunca se commitean (incluye keys/ privado)
+.zvec-grep/
+.codegraph/
+.crystallize/
 
