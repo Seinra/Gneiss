@@ -341,7 +341,7 @@ func (tx *Tx) rollback() {
 				// Note: scanning the whole db is heavy if your db size is large in NoSyncFreeList mode.
 				ids, ferr := tx.db.freepages()
 				if ferr == nil {
-					tx.db.freelist.NoSyncReload(ids)
+					tx.db.freelist.InitFromPageIds(ids)
 				}
 			} else {
 				// Read free page list from freelist page.
