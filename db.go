@@ -608,6 +608,9 @@ func (db *DB) CheckpointWAL() error {
 	if db.wal == nil {
 		return nil
 	}
+	if db.rwtx != nil {
+		return fmt.Errorf("wal checkpoint: active write transaction")
+	}
 	return db.wal.Truncate(db.wal.SafeUpTo())
 }
 

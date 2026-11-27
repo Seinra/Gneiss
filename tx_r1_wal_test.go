@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/Seinra/gneiss/internal/wal"
@@ -314,5 +315,112 @@ func TestR1WAL_NoSyncRoundTrip(t *testing.T) {
 	defer reopened.Close()
 	if got := r1Get(t, reopened, r1BaselineKey); got != r1BaselineValue {
 		t.Fatalf("baseline = %q, want %q", got, r1BaselineValue)
+	}
+}
+
+// TestR1WAL_ConcurrentReaders proves S3: readers stay unblocked while a
+// writer commits and CheckpointWAL runs in between. Readers only assert
+// pre-existing baseline keys (never flaky); writer keys are verified after
+// join + reopen, which also proves the checkpoint discarded nothing durable.
+func TestR1WAL_ConcurrentReaders(t *testing.T) {
+	for _, testCase := range r1MatrixCases() {
+		t.Run(testCase.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "conc.db")
+			db, err := Open(path, 0o600, r1OpenOptions(testCase))
+			if err != nil {
+				t.Fatalf("open failed: %v", err)
+			}
+			r1PutBaseline(t, db)
+
+			const readers = 2
+			const writerBatches = 20
+			done := make(chan struct{})
+			var wg sync.WaitGroup
+			errs := make(chan error, readers)
+			for r := 0; r < readers; r++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						select {
+						case <-done:
+							return
+						default:
+						}
+						if err := db.View(func(tx *Tx) error {
+							bucket := tx.Bucket([]byte(r1BucketName))
+							if bucket == nil {
+								return fmt.Errorf("bucket %q missing", r1BucketName)
+							}
+							if got := bucket.Get([]byte(r1BaselineKey)); string(got) != r1BaselineValue {
+								return fmt.Errorf("baseline = %q", got)
+							}
+							return nil
+						}); err != nil {
+							errs <- err
+							return
+						}
+					}
+				}()
+			}
+
+			for i := 0; i < writerBatches; i++ {
+				key := fmt.Sprintf("wkey-%02d", i)
+				if err := db.Update(func(tx *Tx) error {
+					return tx.Bucket([]byte(r1BucketName)).Put([]byte(key), []byte("wval"))
+				}); err != nil {
+					t.Fatalf("writer commit %d failed: %v", i, err)
+				}
+				if err := db.CheckpointWAL(); err != nil {
+					t.Fatalf("checkpoint after batch %d failed: %v", i, err)
+				}
+			}
+			close(done)
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				t.Fatalf("reader failed: %v", err)
+			}
+
+			if err := db.Close(); err != nil {
+				t.Fatalf("close failed: %v", err)
+			}
+			reopened, err := Open(path, 0o600, r1OpenOptions(testCase))
+			if err != nil {
+				t.Fatalf("reopen failed: %v", err)
+			}
+			defer reopened.Close()
+			for i := 0; i < writerBatches; i++ {
+				key := fmt.Sprintf("wkey-%02d", i)
+				if got := r1Get(t, reopened, key); got != "wval" {
+					t.Fatalf("%s = %q, want %q", key, got, "wval")
+				}
+			}
+		})
+	}
+}
+
+// TestR1WAL_CheckpointRejectsActiveWriter proves CheckpointWAL is
+// fail-closed: calling it with an active write transaction returns an error
+// instead of truncating underneath the writer.
+func TestR1WAL_CheckpointRejectsActiveWriter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "guard.db")
+	db, err := Open(path, 0o600, nil)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	defer db.Close()
+	tx, err := db.Begin(true)
+	if err != nil {
+		t.Fatalf("begin failed: %v", err)
+	}
+	if err := db.CheckpointWAL(); err == nil {
+		t.Fatal("CheckpointWAL with active writer: expected error, got nil")
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("rollback failed: %v", err)
+	}
+	if err := db.CheckpointWAL(); err != nil {
+		t.Fatalf("CheckpointWAL without writer failed: %v", err)
 	}
 }
