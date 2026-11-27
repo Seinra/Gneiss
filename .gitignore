@@ -21,4 +21,5 @@ cover-*.out
 .zvec-grep/
 .codegraph/
 .crystallize/
+.conduit-worktrees/
 

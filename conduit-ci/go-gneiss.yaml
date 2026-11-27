@@ -1,9 +1,18 @@
-# Leg A host-only: mmap y shims exigen host.
+# Leg A host-only (backend:exec): binds 9p fallan flock
+# (go RLock) y la imagen skinny no trae make — host gana.
 commands:
   # probe via version, no env (env miente sin GOPATH)
-  - {command: "go version"}
-  # suite full: ambas freelists + internal + cmd
-  - {command: "make test"}
-# No-gos: nada de sudo ni dmflakey aca.
-# Pins: toolchain en .go-version y go.mod.
-# Nota: -count=1 si el worktree se reutiliza.
+  - command: "go version"
+    backend: exec
+  # suite hashmap: paridad make test, -count=1 anti-cache
+  - command: BBOLT_VERIFY=all TEST_FREELIST_TYPE=hashmap
+      go test -count=1 -timeout 30m . ./internal/... ./cmd/bbolt/...
+    backend: exec
+  # suite array: segunda variante (paridad freelist dual)
+  - command: BBOLT_VERIFY=all TEST_FREELIST_TYPE=array
+      go test -count=1 -timeout 30m . ./internal/... ./cmd/bbolt/...
+    backend: exec
+# No-gos: nada de sudo/dmflakey/robustness (piden Linux+root).
+# Pins: toolchain en .go-version y go.mod, nunca digests aca.
+# Container: BLOQUEADO por infra (RLock go.mod en 9p,
+# job gneiss-p1-container-run-2). Re-evaluar con flock.
