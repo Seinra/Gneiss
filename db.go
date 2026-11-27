@@ -134,18 +134,23 @@ type DB struct {
 	rwtx     *Tx
 	stats    *Stats
 
-	freelist     fl.Interface
-	freelistLoad sync.Once
+	freelist        fl.Interface
+	freelistLoad    sync.Once
+	freelistLoadErr error
 
 	pagePool sync.Pool
 
 	batchMu sync.Mutex
 	batch   *batch
 
-	rwlock   sync.Mutex   // Allows only one writer at a time.
-	metalock sync.Mutex   // Protects meta page access.
-	mmaplock sync.RWMutex // Protects mmap access during remapping.
-	statlock sync.RWMutex // Protects stats access.
+	rwlock sync.Mutex // Allows only one writer at a time.
+
+	// writeCursorStack is the cursor stack that Put and Delete use again for
+	// each key. Only the writable transaction uses it, under rwlock.
+	writeCursorStack []elemRef
+	metalock         sync.Mutex   // Protects meta page access.
+	mmaplock         sync.RWMutex // Protects mmap access during remapping.
+	statlock         sync.RWMutex // Protects stats access.
 
 	ops struct {
 		writeAt func(b []byte, off int64) (n int, err error)
@@ -301,7 +306,11 @@ func Open(path string, mode os.FileMode, options *Options) (db *DB, err error) {
 	}
 
 	if db.PreLoadFreelist {
-		db.loadFreelist()
+		if err := db.loadFreelist(); err != nil {
+			_ = db.close()
+			lg.Errorf("failed to load freelist from db file (%s): %v", path, err)
+			return nil, err
+		}
 	}
 
 	if db.readOnly {
@@ -365,13 +374,19 @@ func (db *DB) getPageSize() (int, error) {
 	return 0, berrors.ErrInvalid
 }
 
+// metaBuffer returns a 4KB buffer aligned for *common.Page, unlike a [0x1000]byte.
+func metaBuffer() []byte {
+	var words [0x1000 / 8]uint64
+	return common.UnsafeByteSlice(unsafe.Pointer(&words), 0, 0, len(words)*8)
+}
+
 // getPageSizeFromFirstMeta reads the pageSize from the first meta page
 func (db *DB) getPageSizeFromFirstMeta() (int, bool, error) {
-	var buf [0x1000]byte
+	buf := metaBuffer()
 	var metaCanRead bool
-	if bw, err := db.file.ReadAt(buf[:], 0); err == nil && bw == len(buf) {
+	if bw, err := db.file.ReadAt(buf, 0); err == nil && bw == len(buf) {
 		metaCanRead = true
-		if m := db.pageInBuffer(buf[:], 0).Meta(); m.Validate() == nil {
+		if m := db.pageInBuffer(buf, 0).Meta(); m.Validate() == nil {
 			return int(m.PageSize()), metaCanRead, nil
 		}
 	}
@@ -399,15 +414,15 @@ func (db *DB) getPageSizeFromSecondMeta() (int, bool, error) {
 	//
 	// TODO: should we support larger page size?
 	for i := 0; i <= 14; i++ {
-		var buf [0x1000]byte
+		buf := metaBuffer()
 		var pos int64 = 1024 << uint(i)
 		if pos >= fileSize-1024 {
 			break
 		}
-		bw, err := db.file.ReadAt(buf[:], pos)
+		bw, err := db.file.ReadAt(buf, pos)
 		if (err == nil && bw == len(buf)) || (err == io.EOF && int64(bw) == (fileSize-pos)) {
 			metaCanRead = true
-			if m := db.pageInBuffer(buf[:], 0).Meta(); m.Validate() == nil {
+			if m := db.pageInBuffer(buf, 0).Meta(); m.Validate() == nil {
 				return int(m.PageSize()), metaCanRead, nil
 			}
 		}
@@ -419,20 +434,57 @@ func (db *DB) getPageSizeFromSecondMeta() (int, bool, error) {
 // loadFreelist reads the freelist if it is synced, or reconstructs it
 // by scanning the DB if it is not synced. It assumes there are no
 // concurrent accesses being made to the freelist.
-func (db *DB) loadFreelist() {
+//
+// A freelist that violates the invariants the writer maintains (see
+// validateFreelist) is reported as an error instead of being accepted
+// and panicking in the middle of a later commit.
+func (db *DB) loadFreelist() error {
 	db.freelistLoad.Do(func() {
 		db.freelist = newFreelist(db.FreelistType)
 		if !db.hasSyncedFreelist() {
 			// Reconstruct free list by scanning the DB.
-			db.freelist.Init(db.freepages())
+			ids, err := db.freepages()
+			if err != nil {
+				db.freelistLoadErr = err
+				return
+			}
+			db.freelist.Init(ids)
 		} else {
 			// Read free list from freelist page.
 			db.freelist.Read(db.page(db.meta().Freelist()))
 		}
-		if db.stats != nil {
+		db.freelistLoadErr = db.validateFreelist()
+		if db.freelistLoadErr == nil && db.stats != nil {
 			db.stats.FreePageN = db.freelist.FreeCount()
 		}
 	})
+	return db.freelistLoadErr
+}
+
+// validateFreelist checks the cheap structural invariants of the loaded
+// freelist that the writer always maintains: every entry must be a real
+// page id (never a meta page), must lie below the high-water mark, and
+// must appear at most once. Without this, a corrupt freelist is accepted
+// at open and only dies later, mid-commit, with a panic such as
+// "invalid page allocation: 0" or "page N already freed" (see #1319).
+func (db *DB) validateFreelist() error {
+	highWaterMark := db.meta().Pgid()
+	ids := make([]common.Pgid, db.freelist.Count())
+	db.freelist.Copyall(ids)
+	seen := make(map[common.Pgid]struct{}, len(ids))
+	for _, id := range ids {
+		if id <= 1 {
+			return fmt.Errorf("freelist contains invalid page id %d", id)
+		}
+		if id >= highWaterMark {
+			return fmt.Errorf("freelist page id %d is at or above the high-water mark %d", id, highWaterMark)
+		}
+		if _, ok := seen[id]; ok {
+			return fmt.Errorf("freelist contains duplicate page id %d", id)
+		}
+		seen[id] = struct{}{}
+	}
+	return nil
 }
 
 func (db *DB) hasSyncedFreelist() bool {
@@ -1132,6 +1184,180 @@ func (db *DB) page(id common.Pgid) *common.Page {
 	return (*common.Page)(unsafe.Pointer(&db.data[pos]))
 }
 
+// prefetchChildren hints to the kernel that the children of the given branch
+// page are about to be read, so that it can start reading all of them from
+// disk right away rather than one after the other as they are accessed. That
+// includes the overflow pages of the children that are read. It does nothing
+// for any other type of page. No page at or beyond the given high water mark
+// is looked at.
+func (db *DB) prefetchChildren(p *common.Page, hwm common.Pgid) {
+	// There is no point in locating the pages if the kernel can't be told
+	// about them.
+	if !prefetchSupported {
+		return
+	}
+
+	if !p.IsBranchPage() || p.Count() == 0 {
+		return
+	}
+
+	// Children that are next to each other in the file are requested with
+	// a single call.
+	first := p.BranchPageElement(0).Pgid()
+	last := first
+	for i := uint16(1); i < p.Count(); i++ {
+		id := p.BranchPageElement(i).Pgid()
+		if id == last+1 {
+			last = id
+			continue
+		}
+
+		db.prefetchPages(first, last)
+		first, last = id, id
+	}
+	db.prefetchPages(first, last)
+
+	// Whether a child has overflow pages is only known from its header,
+	// which is being read by now. Request these before any of the
+	// children is visited, so that they are read at the same time too.
+	//
+	// The children haven't been verified yet. The mmap can be larger than
+	// the file, so only pages below the high water mark are safe to read.
+	limit := common.Pgid(db.datasz / db.pageSize)
+	if hwm < limit {
+		limit = hwm
+	}
+	for i := uint16(0); i < p.Count(); i++ {
+		id := p.BranchPageElement(i).Pgid()
+		if id >= limit {
+			continue
+		}
+
+		// The overflow pages of a child are located by its id, so don't
+		// go by a header with another one. They have to be below the
+		// high water mark as well.
+		child := db.page(id)
+		if child.Id() != id || uint64(child.Overflow()) >= uint64(limit-id) {
+			continue
+		}
+		forEachOverflowRead(child, db.pageSize, db.prefetchPages)
+	}
+}
+
+// forEachOverflowRead calls fn with every range of overflow pages of the
+// given page that is read when the freelist is reconstructed. For a branch
+// page that is all of them. For a leaf page it is only those that hold a key
+// or a bucket, the rest of the values is not looked at.
+func forEachOverflowRead(p *common.Page, pageSize int, fn func(first, last common.Pgid)) {
+	overflow := common.Pgid(p.Overflow())
+	if overflow == 0 || pageSize <= 0 {
+		return
+	}
+
+	if p.IsBranchPage() {
+		fn(p.Id()+1, p.Id()+overflow)
+		return
+	}
+	if !p.IsLeafPage() {
+		return
+	}
+
+	// Don't read elements from beyond the page if its count is corrupt.
+	elements := uint64(common.PageHeaderSize) + uint64(p.Count())*uint64(common.LeafPageElementSize)
+	if elements > (uint64(overflow)+1)*uint64(pageSize) {
+		return
+	}
+
+	// The elements are stored in order, so remembering the last page that
+	// was reported is enough to not report a page twice.
+	//
+	// The offsets are computed with 64 bits, the sizes of a corrupt
+	// element could make them wrap around with less.
+	//
+	// Pages that are next to each other are reported as a single range.
+	var reported, pendingFirst, pendingLast common.Pgid
+	base := uintptr(unsafe.Pointer(p))
+	for i := uint16(0); i < p.Count(); i++ {
+		elem := p.LeafPageElement(i)
+		size := uint64(elem.Ksize())
+		if elem.IsBucketEntry() {
+			size += uint64(elem.Vsize())
+		}
+		if size == 0 {
+			continue
+		}
+
+		start := uint64(uintptr(unsafe.Pointer(elem))-base) + uint64(elem.Pos())
+		first := common.Pgid(start / uint64(pageSize))
+		last := common.Pgid((start + size - 1) / uint64(pageSize))
+		if first <= reported {
+			first = reported + 1
+		}
+		if last > overflow {
+			last = overflow
+		}
+		if first > last {
+			continue
+		}
+
+		reported = last
+		if pendingLast != 0 && first == pendingLast+1 {
+			pendingLast = last
+			continue
+		}
+
+		if pendingLast != 0 {
+			fn(p.Id()+pendingFirst, p.Id()+pendingLast)
+		}
+		pendingFirst, pendingLast = first, last
+	}
+	if pendingLast != 0 {
+		fn(p.Id()+pendingFirst, p.Id()+pendingLast)
+	}
+}
+
+// prefetchPages hints to the kernel that the given range of pages is about to
+// be read.
+func (db *DB) prefetchPages(first, last common.Pgid) {
+	start, end, ok := prefetchRange(first, last, db.pageSize, os.Getpagesize(), db.datasz)
+	if !ok {
+		return
+	}
+
+	madviseWillNeed(db.data[start:end:end])
+}
+
+// prefetchRange returns the range of bytes within a mmap of the given size
+// that holds the given range of pages. The range is widened to start and end
+// at boundaries of OS pages, which can be larger than the pages of a database.
+func prefetchRange(first, last common.Pgid, pageSize, osPageSize, mmapSize int) (int, int, bool) {
+	if first > last || pageSize <= 0 || osPageSize <= 0 {
+		return 0, 0, false
+	}
+
+	// Don't touch anything beyond the mmap. That also takes care of page
+	// ids that are too large for the offsets below to be computed.
+	if uint64(last) >= uint64(mmapSize)/uint64(pageSize) {
+		return 0, 0, false
+	}
+
+	start := int(first) * pageSize
+	end := (int(last) + 1) * pageSize
+
+	// The end is limited to the mmap before it is rounded up, since it
+	// could overflow otherwise.
+	start -= start % osPageSize
+	if rem := end % osPageSize; rem != 0 {
+		if add := osPageSize - rem; add > mmapSize-end {
+			end = mmapSize
+		} else {
+			end += add
+		}
+	}
+
+	return start, end, true
+}
+
 // pageInBuffer retrieves a page reference from a given byte array based on the current page size.
 func (db *DB) pageInBuffer(b []byte, id common.Pgid) *common.Page {
 	return (*common.Page)(unsafe.Pointer(&b[id*common.Pgid(db.pageSize)]))
@@ -1274,17 +1500,16 @@ func (db *DB) IsReadOnly() bool {
 	return db.readOnly
 }
 
-func (db *DB) freepages() []common.Pgid {
+func (db *DB) freepages() (fids []common.Pgid, err error) {
 	tx, err := db.beginTx()
+	if err != nil {
+		return nil, fmt.Errorf("freepages: failed to open read only tx: %w", err)
+	}
 	defer func() {
-		err = tx.Rollback()
-		if err != nil {
-			panic("freepages: failed to rollback tx")
+		if rerr := tx.Rollback(); rerr != nil && err == nil {
+			err = fmt.Errorf("freepages: failed to rollback tx: %w", rerr)
 		}
 	}()
-	if err != nil {
-		panic("freepages: failed to open read only tx")
-	}
 
 	reachable := make(map[common.Pgid]*common.Page)
 	nofreed := make(map[common.Pgid]bool)
@@ -1292,23 +1517,30 @@ func (db *DB) freepages() []common.Pgid {
 
 	go func() {
 		defer close(ech)
+		defer func() {
+			if r := recover(); r != nil {
+				ech <- fmt.Errorf("%v", r)
+			}
+		}()
 		tx.recursivelyCheckBucket(tx.root, reachable, nofreed, HexKVStringer(), ech)
 	}()
-	// following for loop will exit once channel is closed in the above goroutine.
-	// we don't need to wait explictly with a waitgroup
+	// Drain every error so the walker is not left blocked on a send if we
+	// return after the first finding.
 	for e := range ech {
-		panic(fmt.Sprintf("freepages: failed to get all reachable pages (%v)", e))
+		if err == nil {
+			err = fmt.Errorf("freepages: failed to get all reachable pages: %w", e)
+		}
+	}
+	if err != nil {
+		return nil, err
 	}
 
-	// TODO: If check bucket reported any corruptions (ech) we shouldn't proceed to freeing the pages.
-
-	var fids []common.Pgid
 	for i := common.Pgid(2); i < db.meta().Pgid(); i++ {
 		if _, ok := reachable[i]; !ok {
 			fids = append(fids, i)
 		}
 	}
-	return fids
+	return fids, nil
 }
 
 func newFreelist(freelistType FreelistType) fl.Interface {
