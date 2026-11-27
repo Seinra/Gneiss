@@ -118,6 +118,16 @@ func (o *benchOptions) Validate() error {
 		return fmt.Errorf("concurrent-readers must be 0, 1 or 2: %d", o.concurrentReaders)
 	}
 
+	// The concurrent path only implements flat write modes; nest/del would be
+	// silently mis-measured, so reject them here instead of in the writer.
+	if o.concurrentReaders > 0 {
+		switch o.writeMode {
+		case "seq", "rnd":
+		default:
+			return fmt.Errorf("concurrent-readers supports write modes seq, rnd (got %s)", o.writeMode)
+		}
+	}
+
 	// Generate temp path if one is not passed in.
 	if o.path == "" {
 		f, err := os.CreateTemp("", "bolt-bench-")
@@ -194,13 +204,17 @@ func benchFunc(cmd *cobra.Command, options *benchOptions) error {
 	db.NoSync = options.noSync
 	defer db.Close()
 
-	// W13 concurrent path lives in benchFunc (writer Update + 1-2 View last-N),
-	// not inside the single-View helpers. Output contract stays # Write / # Read.
+	// W13 concurrent path lives in benchFunc: 1 writer (Update) + 1-2 readers
+	// (View). Both honor --write-mode/--read-mode (flat modes seq, rnd);
+	// nest/del write modes are rejected in Validate. Output contract stays
+	// # Write / # Read.
+	r := rand.New(rand.NewSource(time.Now().UnixNano()))
+
 	if options.concurrentReaders > 0 {
 		var writeResults, readResults benchResults
 		fmt.Fprintf(cmd.ErrOrStderr(), "starting write benchmark.\n")
 		fmt.Fprintf(cmd.ErrOrStderr(), "starting read benchmark.\n")
-		if err := runConcurrentBench(cmd, db, options, &writeResults, &readResults); err != nil {
+		if err := runConcurrentBench(cmd, db, options, &writeResults, &readResults, r); err != nil {
 			return fmt.Errorf("bench: concurrent: %s", err)
 		}
 		if options.goBenchOutput {
@@ -217,8 +231,6 @@ func benchFunc(cmd *cobra.Command, options *benchOptions) error {
 
 		return nil
 	}
-
-	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 
 	var writeResults benchResults
 
@@ -511,7 +523,7 @@ func runReads(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, results 
 
 type nestedKey struct{ bucket, key []byte }
 
-func runReadsSequential(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, results *benchResults) error {
+func runReadsSequential(_ *cobra.Command, db *gneiss.DB, options *benchOptions, results *benchResults) error {
 	return db.View(func(tx *gneiss.Tx) error {
 		t := time.Now()
 
@@ -549,7 +561,7 @@ func runReadsSequential(cmd *cobra.Command, db *gneiss.DB, options *benchOptions
 	})
 }
 
-func runReadsRandom(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, keys []nestedKey, results *benchResults) error {
+func runReadsRandom(_ *cobra.Command, db *gneiss.DB, options *benchOptions, keys []nestedKey, results *benchResults) error {
 	return db.View(func(tx *gneiss.Tx) error {
 		t := time.Now()
 
@@ -588,7 +600,7 @@ func runReadsRandom(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, ke
 	})
 }
 
-func runReadsSequentialNested(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, results *benchResults) error {
+func runReadsSequentialNested(_ *cobra.Command, db *gneiss.DB, options *benchOptions, results *benchResults) error {
 	return db.View(func(tx *gneiss.Tx) error {
 		t := time.Now()
 
@@ -625,7 +637,7 @@ func runReadsSequentialNested(cmd *cobra.Command, db *gneiss.DB, options *benchO
 	})
 }
 
-func runReadsRandomNested(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, nestedKeys []nestedKey, results *benchResults) error {
+func runReadsRandomNested(_ *cobra.Command, db *gneiss.DB, options *benchOptions, nestedKeys []nestedKey, results *benchResults) error {
 	return db.View(func(tx *gneiss.Tx) error {
 		t := time.Now()
 
@@ -715,7 +727,7 @@ func runReadsReverse(db *gneiss.DB, options *benchOptions, results *benchResults
 // runConcurrentBench implements W13 in benchFunc (not in single-View helpers):
 // 1 sequential writer (Update append) + 1-2 concurrent readers (View last-N).
 // Both result sets reuse benchResults atomics. Durations share the same wall clock.
-func runConcurrentBench(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, writeResults, readResults *benchResults) error {
+func runConcurrentBench(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, writeResults, readResults *benchResults, r *rand.Rand) error {
 	if options.profileMode == "rw" || options.profileMode == "w" || options.profileMode == "r" {
 		startProfiling(cmd, options)
 		defer stopProfiling(cmd)
@@ -729,6 +741,10 @@ func runConcurrentBench(cmd *cobra.Command, db *gneiss.DB, options *benchOptions
 	go checkProgress(readResults, readFinish, cmd.ErrOrStderr())
 	defer close(readFinish)
 
+	// Keys written so far, shared with rnd readers under mu.
+	var mu sync.Mutex
+	var keys [][]byte
+
 	t := time.Now()
 	writerDone := make(chan struct{})
 	var wg sync.WaitGroup
@@ -736,11 +752,11 @@ func runConcurrentBench(cmd *cobra.Command, db *gneiss.DB, options *benchOptions
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			concurrentLastNReader(db, options, readResults, writerDone)
+			concurrentReader(db, options, readResults, writerDone, &mu, &keys)
 		}()
 	}
 
-	writeErr := runConcurrentWriter(cmd, db, options, writeResults)
+	writeErr := runConcurrentWriter(cmd, db, options, writeResults, r, &mu, &keys)
 	close(writerDone)
 	wg.Wait()
 
@@ -751,8 +767,17 @@ func runConcurrentBench(cmd *cobra.Command, db *gneiss.DB, options *benchOptions
 	return writeErr
 }
 
-func runConcurrentWriter(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, results *benchResults) error {
+func runConcurrentWriter(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, results *benchResults, r *rand.Rand, mu *sync.Mutex, keys *[][]byte) error {
 	var seq uint64
+	var keySource func() uint64
+	switch options.writeMode {
+	case "seq":
+		keySource = func() uint64 { seq++; return seq }
+	case "rnd":
+		keySource = func() uint64 { return uint64(r.Uint32()) }
+	default:
+		return fmt.Errorf("concurrent bench: write mode %q not supported (seq, rnd)", options.writeMode)
+	}
 	for i := int64(0); i < options.iterations; i += options.batchSize {
 		if err := db.Update(func(tx *gneiss.Tx) error {
 			b, _ := tx.CreateBucketIfNotExists(benchBucketName)
@@ -760,13 +785,15 @@ func runConcurrentWriter(cmd *cobra.Command, db *gneiss.DB, options *benchOption
 
 			fmt.Fprintf(cmd.ErrOrStderr(), "Starting write iteration %d\n", i)
 			for j := int64(0); j < options.batchSize; j++ {
-				seq++
 				key := make([]byte, options.keySize)
 				value := make([]byte, options.valueSize)
-				putBenchKey(key, options.sessionID, seq)
+				putBenchKey(key, options.sessionID, keySource())
 				if err := b.Put(key, value); err != nil {
 					return err
 				}
+				mu.Lock()
+				*keys = append(*keys, key)
+				mu.Unlock()
 				results.addCompletedOps(1)
 			}
 			fmt.Fprintf(cmd.ErrOrStderr(), "Finished write iteration %d\n", i)
@@ -777,6 +804,89 @@ func runConcurrentWriter(cmd *cobra.Command, db *gneiss.DB, options *benchOption
 		}
 	}
 	return nil
+}
+
+// concurrentReader honors --read-mode: seq scans forward, rnd point-gets
+// keys written so far, reverse walks last-N backwards.
+func concurrentReader(db *gneiss.DB, options *benchOptions, results *benchResults, done <-chan struct{}, mu *sync.Mutex, keys *[][]byte) {
+	switch options.readMode {
+	case "seq":
+		concurrentSeqReader(db, options, results, done)
+	case "rnd":
+		concurrentRndReader(db, results, done, mu, keys)
+	default:
+		concurrentLastNReader(db, options, results, done)
+	}
+}
+
+func concurrentSeqReader(db *gneiss.DB, options *benchOptions, results *benchResults, done <-chan struct{}) {
+	_ = options
+	for {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		_ = db.View(func(tx *gneiss.Tx) error {
+			b := tx.Bucket(benchBucketName)
+			if b == nil {
+				return nil
+			}
+			c := b.Cursor()
+			var n int64
+			for k, v := c.First(); k != nil; k, v = c.Next() {
+				if v == nil {
+					continue
+				}
+				n++
+			}
+			if n > 0 {
+				results.addCompletedOps(n)
+			}
+			return nil
+		})
+		select {
+		case <-done:
+			return
+		default:
+		}
+	}
+}
+
+func concurrentRndReader(db *gneiss.DB, results *benchResults, done <-chan struct{}, mu *sync.Mutex, keys *[][]byte) {
+	r := rand.New(rand.NewSource(time.Now().UnixNano()))
+	for {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		mu.Lock()
+		n := len(*keys)
+		var key []byte
+		if n > 0 {
+			key = append([]byte(nil), (*keys)[r.Intn(n)]...)
+		}
+		mu.Unlock()
+		if key == nil {
+			continue
+		}
+		_ = db.View(func(tx *gneiss.Tx) error {
+			b := tx.Bucket(benchBucketName)
+			if b == nil {
+				return nil
+			}
+			if v := b.Get(key); v != nil {
+				results.addCompletedOps(1)
+			}
+			return nil
+		})
+		select {
+		case <-done:
+			return
+		default:
+		}
+	}
 }
 
 func concurrentLastNReader(db *gneiss.DB, options *benchOptions, results *benchResults, done <-chan struct{}) {

@@ -45,6 +45,10 @@ func TestBenchCommand_Run(t *testing.T) {
 		"w2 reverse last-10": {[]string{"--count", "100", "--key-size", "16", "--value-size", "256", "--write-mode", "seq", "--read-mode", "reverse", "--last-n", "10"}},
 		"w4 single-insert":   {[]string{"--count", "100", "--key-size", "16", "--value-size", "256", "--write-mode", "seq", "--batch-size", "1"}},
 		"w13 concurrent 1R":  {[]string{"--count", "100", "--key-size", "16", "--value-size", "256", "--batch-size", "10", "--concurrent-readers", "1", "--last-n", "10"}},
+		// Correction R2-01/R3-1: concurrent path honors modes — rnd writes,
+		// seq reads, reverse default all run green; nest write rejected.
+		"w13 concurrent rnd":      {[]string{"--count", "100", "--key-size", "16", "--value-size", "256", "--batch-size", "10", "--write-mode", "rnd", "--read-mode", "rnd", "--concurrent-readers", "1", "--last-n", "10"}},
+		"w13 concurrent seq-read": {[]string{"--count", "100", "--key-size", "16", "--value-size", "256", "--batch-size", "10", "--read-mode", "seq", "--concurrent-readers", "1"}},
 	}
 
 	for name, test := range tests {
@@ -83,4 +87,16 @@ func TestBenchCommand_Run(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Correction R2-01/R3-1: nest/del write modes stay rejected in the concurrent
+// path instead of being silently measured as a different workload.
+func TestBenchCommand_ConcurrentRejectsUnsupportedWriteMode(t *testing.T) {
+	rootCmd := command.NewRootCommand()
+	rootCmd.SetOut(newSafeWriter())
+	rootCmd.SetErr(newSafeWriter())
+	rootCmd.SetArgs([]string{"bench", "--count", "10", "--write-mode", "seq-nest", "--concurrent-readers", "1"})
+	err := rootCmd.Execute()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "concurrent-readers supports write modes seq, rnd")
 }
