@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"sort"
 
-	"go.etcd.io/bbolt/internal/common"
+	"github.com/Seinra/gneiss/internal/common"
 )
 
 // array stores the free pages as a sorted slice of page ids.

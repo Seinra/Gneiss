@@ -8,7 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"go.etcd.io/bbolt/internal/common"
+	"github.com/Seinra/gneiss/internal/common"
 )
 
 func TestCodec_RoundTrip(t *testing.T) {

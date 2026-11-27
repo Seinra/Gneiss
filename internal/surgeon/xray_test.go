@@ -7,11 +7,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"go.etcd.io/bbolt"
-	"go.etcd.io/bbolt/internal/btesting"
-	"go.etcd.io/bbolt/internal/common"
-	"go.etcd.io/bbolt/internal/guts_cli"
-	"go.etcd.io/bbolt/internal/surgeon"
+	"github.com/Seinra/gneiss"
+	"github.com/Seinra/gneiss/internal/btesting"
+	"github.com/Seinra/gneiss/internal/common"
+	"github.com/Seinra/gneiss/internal/guts_cli"
+	"github.com/Seinra/gneiss/internal/surgeon"
 )
 
 func TestFindPathsToKey(t *testing.T) {
@@ -96,7 +96,7 @@ func TestFindPathsToKey_MultipleBuckets(t *testing.T) {
 	// Fill each bucket with enough entries that it owns a real (non-inline)
 	// root page and its own leaf pages, so the shared key lands on a pgid
 	// the visited map actually tracks.
-	require.NoError(t, db.Update(func(tx *bbolt.Tx) error {
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
 		for _, name := range [][]byte{bucketA, bucketB} {
 			b, err := tx.CreateBucket(name)
 			require.NoError(t, err)
@@ -137,7 +137,7 @@ func TestFindPathsToKey_Bucket(t *testing.T) {
 			func(tx int, k int) []byte { return []byte(fmt.Sprintf("%04d", k)) },
 			func(tx int, k int) []byte { return make([]byte, 100) },
 		))
-	require.NoError(t, db.Update(func(tx *bbolt.Tx) error {
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
 		sb, err := tx.Bucket(rootBucket).CreateBucket(subBucket)
 		require.NoError(t, err)
 		require.NoError(t, sb.Put([]byte("foo"), []byte("bar")))

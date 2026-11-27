@@ -1,15 +1,14 @@
-bbolt
+Gneiss
 =====
 
-[![Go Report Card](https://goreportcard.com/badge/go.etcd.io/bbolt?style=flat-square)](https://goreportcard.com/report/go.etcd.io/bbolt)
-[![Go Reference](https://pkg.go.dev/badge/go.etcd.io/bbolt.svg)](https://pkg.go.dev/go.etcd.io/bbolt)
-[![Releases](https://img.shields.io/github/release/etcd-io/bbolt/all.svg?style=flat-square)](https://github.com/etcd-io/bbolt/releases)
-[![LICENSE](https://img.shields.io/github/license/etcd-io/bbolt.svg?style=flat-square)](https://github.com/etcd-io/bbolt/blob/master/LICENSE)
+[![Go Report Card](https://goreportcard.com/badge/github.com/Seinra/gneiss?style=flat-square)](https://goreportcard.com/report/github.com/Seinra/gneiss)
+[![Go Reference](https://pkg.go.dev/badge/github.com/Seinra/gneiss.svg)](https://pkg.go.dev/github.com/Seinra/gneiss)
+[![Releases](https://img.shields.io/github/release/Seinra/Gneiss/all.svg?style=flat-square)](https://github.com/Seinra/Gneiss/releases)
+[![LICENSE](https://img.shields.io/github/license/Seinra/Gneiss.svg?style=flat-square)](https://github.com/Seinra/Gneiss/blob/main/LICENSE)
 
-bbolt is a fork of [Ben Johnson's][gh_ben] [Bolt][bolt] key/value
-store. The purpose of this fork is to provide the Go community with an active
-maintenance and development target for Bolt; the goal is improved reliability
-and stability. bbolt includes bug fixes, performance enhancements, and features
+Gneiss is a private fork of [bbolt][bbolt-upstream] (itself a fork of [Ben Johnson's][gh_ben] [Bolt][bolt]) key/value
+store, focused on hardening and performance. It keeps bbolt's maintenance goal: improved reliability
+and stability, with bug fixes, performance enhancements, and features
 not found in Bolt while preserving backwards compatibility with the Bolt API.
 
 Bolt is a pure Go key/value store inspired by [Howard Chu's][hyc_symas]
@@ -23,6 +22,7 @@ and setting values. That's it.
 
 [gh_ben]: https://github.com/benbjohnson
 [bolt]: https://github.com/boltdb/bolt
+[bbolt-upstream]: https://github.com/etcd-io/bbolt
 [hyc_symas]: https://twitter.com/hyc_symas
 [lmdb]: https://www.symas.com/symas-embedded-database-lmdb
 
@@ -36,7 +36,7 @@ Shopify and Heroku use Bolt-backed services every day.
 
 ## Project versioning
 
-bbolt uses [semantic versioning](http://semver.org).
+Gneiss uses [semantic versioning](http://semver.org).
 API should not change between patch and minor releases.
 New minor versions may add additional features to the API.
 
@@ -76,31 +76,31 @@ New minor versions may add additional features to the API.
 
 ### Installing
 
-To start using `bbolt`, install Go and run `go get`:
+To start using `gneiss`, install Go and run `go get`:
 ```sh
-$ go get go.etcd.io/bbolt@latest
+$ go get github.com/Seinra/gneiss@latest
 ```
 
 This will retrieve the library and update your `go.mod` and `go.sum` files.
 
 To run the command line utility, execute:
 ```sh
-$ go run go.etcd.io/bbolt/cmd/bbolt@latest
+$ go run github.com/Seinra/gneiss/cmd/gneiss@latest
 ```
 
-Run `go install` to install the `bbolt` command line utility into
+Run `go install` to install the `gneiss` command line utility into
 your `$GOBIN` path, which defaults to `$GOPATH/bin` or `$HOME/go/bin` if the
 `GOPATH` environment variable is not set.
 ```sh
-$ go install go.etcd.io/bbolt/cmd/bbolt@latest
+$ go install github.com/Seinra/gneiss/cmd/gneiss@latest
 ```
 
-### Importing bbolt
+### Importing Gneiss
 
-To use bbolt as an embedded key-value store, import as:
+To use Gneiss as an embedded key-value store, import as:
 
 ```go
-import bolt "go.etcd.io/bbolt"
+import bolt "github.com/Seinra/gneiss"
 
 db, err := bolt.Open(path, 0600, nil)
 if err != nil {
@@ -123,7 +123,7 @@ package main
 import (
 	"log"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/Seinra/gneiss"
 )
 
 func main() {
@@ -608,7 +608,7 @@ this from a read-only transaction, it will perform a hot backup and not block
 your other database reads and writes.
 
 By default, it will use a regular file handle which will utilize the operating
-system's page cache. See the [`Tx`](https://godoc.org/go.etcd.io/bbolt#Tx)
+system's page cache. See the [`Tx`](https://godoc.org/github.com/Seinra/gneiss#Tx)
 documentation for information about optimizing for larger-than-RAM datasets.
 
 One common use case is to backup over HTTP so you can use tools like `cURL` to
@@ -958,7 +958,7 @@ them via pull request.
 
 ## Known Issues
 
-- bbolt might run into data corruption issue on Linux when the feature
+- Gneiss might run into data corruption issue on Linux when the feature
   [ext4: fast commit](https://lwn.net/Articles/842385/), which was introduced in
   linux kernel version v5.10, is enabled. The fixes to the issue are included in
   stable LTS patchlevels 5.10.94+ and 5.15.17+ (ftruncate tracking), plus

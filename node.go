@@ -1,11 +1,11 @@
-package bbolt
+package gneiss
 
 import (
 	"bytes"
 	"fmt"
 	"sort"
 
-	"go.etcd.io/bbolt/internal/common"
+	"github.com/Seinra/gneiss/internal/common"
 )
 
 // node represents an in-memory, deserialized page.

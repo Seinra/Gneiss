@@ -6,7 +6,7 @@ import (
 	"slices"
 	"sort"
 
-	"go.etcd.io/bbolt/internal/common"
+	"github.com/Seinra/gneiss/internal/common"
 )
 
 type txPending struct {

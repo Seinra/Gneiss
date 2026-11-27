@@ -1,4 +1,4 @@
-package bbolt
+package gneiss
 
 import (
 	"errors"
@@ -10,9 +10,9 @@ import (
 	"time"
 	"unsafe"
 
-	berrors "go.etcd.io/bbolt/errors"
-	"go.etcd.io/bbolt/internal/common"
-	fl "go.etcd.io/bbolt/internal/freelist"
+	berrors "github.com/Seinra/gneiss/errors"
+	"github.com/Seinra/gneiss/internal/common"
+	fl "github.com/Seinra/gneiss/internal/freelist"
 )
 
 // The time elapsed between consecutive file locking attempts.
@@ -74,7 +74,7 @@ type DB struct {
 	// https://github.com/boltdb/bolt/issues/284
 	NoGrowSync bool
 
-	// When `true`, bbolt will always load the free pages when opening the DB.
+	// When `true`, Gneiss will always load the free pages when opening the DB.
 	// When opening db in write mode, this flag will always automatically
 	// set to `true`.
 	PreLoadFreelist bool
@@ -168,7 +168,7 @@ func (db *DB) Path() string {
 
 // GoString returns the Go string representation of the database.
 func (db *DB) GoString() string {
-	return fmt.Sprintf("bolt.DB{path:%q}", db.path)
+	return fmt.Sprintf("gneiss.DB{path:%q}", db.path)
 }
 
 // String returns the string representation of the database.
@@ -218,9 +218,9 @@ func Open(path string, mode os.FileMode, options *Options) (db *DB, err error) {
 		lg.Infof("Opening db file (%s) with mode %s and with options: %s", path, mode, options)
 		defer func() {
 			if err != nil {
-				lg.Errorf("Opening bbolt db (%s) failed: %v", path, err)
+				lg.Errorf("Opening Gneiss db (%s) failed: %v", path, err)
 			} else {
-				lg.Infof("Opening bbolt db (%s) successfully", path)
+				lg.Infof("Opening Gneiss db (%s) successfully", path)
 			}
 		}()
 	}
@@ -779,7 +779,7 @@ func (db *DB) close() error {
 		if !db.readOnly {
 			// Unlock the file.
 			if err := funlock(db); err != nil {
-				errs = append(errs, fmt.Errorf("bolt.Close(): funlock error: %w", err))
+				errs = append(errs, fmt.Errorf("gneiss.Close(): funlock error: %w", err))
 			}
 		}
 
@@ -1145,12 +1145,12 @@ func safelyCall(fn func(*Tx) error, tx *Tx) (err error) {
 // then it allows you to force the database file to sync against the disk.
 func (db *DB) Sync() (err error) {
 	if lg := db.Logger(); lg != discardLogger {
-		lg.Debugf("Syncing bbolt db (%s)", db.path)
+		lg.Debugf("Syncing Gneiss db (%s)", db.path)
 		defer func() {
 			if err != nil {
-				lg.Errorf("[GOOS: %s, GOARCH: %s] syncing bbolt db (%s) failed: %v", runtime.GOOS, runtime.GOARCH, db.path, err)
+				lg.Errorf("[GOOS: %s, GOARCH: %s] syncing Gneiss db (%s) failed: %v", runtime.GOOS, runtime.GOARCH, db.path, err)
 			} else {
-				lg.Debugf("Syncing bbolt db (%s) successfully", db.path)
+				lg.Debugf("Syncing Gneiss db (%s) successfully", db.path)
 			}
 		}()
 	}
@@ -1383,7 +1383,7 @@ func (db *DB) meta() *common.Meta {
 
 	// This should never be reached, because both meta1 and meta0 were validated
 	// on mmap() and we do fsync() on every write.
-	panic("bolt.DB.meta(): invalid meta pages")
+	panic("gneiss.DB.meta(): invalid meta pages")
 }
 
 // allocate returns a contiguous block of memory starting at a given page.
@@ -1617,7 +1617,7 @@ type Options struct {
 	// used memory can't be reclaimed. (UNIX only)
 	Mlock bool
 
-	// Logger is the logger used for bbolt.
+	// Logger is the logger used for gneiss.
 	Logger Logger
 
 	// NoStatistics turns off statistics collection, Stats method will

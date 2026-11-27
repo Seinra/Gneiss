@@ -1,4 +1,4 @@
-package bbolt
+package gneiss
 
 import (
 	"fmt"
@@ -8,7 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"go.etcd.io/bbolt/internal/common"
+	"github.com/Seinra/gneiss/internal/common"
 )
 
 // TestTx_recursivelyCheckBucket ensures that checking all buckets reaches

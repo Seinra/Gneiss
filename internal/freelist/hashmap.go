@@ -7,7 +7,7 @@ import (
 	"slices"
 	"sort"
 
-	"go.etcd.io/bbolt/internal/common"
+	"github.com/Seinra/gneiss/internal/common"
 )
 
 // pidSet holds the set of starting pgids which have the same span size

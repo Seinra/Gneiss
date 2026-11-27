@@ -1,4 +1,4 @@
-package bbolt_test
+package gneiss_test
 
 import (
 	"bytes"

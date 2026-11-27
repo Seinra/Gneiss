@@ -5,7 +5,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"go.etcd.io/bbolt/errors"
+	"github.com/Seinra/gneiss/errors"
 )
 
 func TestMeta_Validate(t *testing.T) {

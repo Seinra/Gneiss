@@ -6,8 +6,8 @@ cover.out
 cover-*.out
 /.idea
 *.iml
-/bbolt
-/cmd/bbolt/bbolt
+/gneiss
+/cmd/gneiss/gneiss
 .DS_Store
 # Gneiss loop artifacts (Rule 15: manifest-tracked ⇒ gitignored; manifest itself never ignored)
 /GNEISS_LOOP.md

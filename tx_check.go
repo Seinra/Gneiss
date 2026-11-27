@@ -1,11 +1,11 @@
-package bbolt
+package gneiss
 
 import (
 	"bytes"
 	"encoding/hex"
 	"fmt"
 
-	"go.etcd.io/bbolt/internal/common"
+	"github.com/Seinra/gneiss/internal/common"
 )
 
 // Check performs several consistency checks on the database for this transaction.

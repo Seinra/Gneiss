@@ -1,10 +1,10 @@
-package bbolt
+package gneiss
 
 import (
 	"fmt"
 
-	"go.etcd.io/bbolt/errors"
-	"go.etcd.io/bbolt/internal/common"
+	"github.com/Seinra/gneiss/errors"
+	"github.com/Seinra/gneiss/internal/common"
 )
 
 // Cursor represents an iterator that can traverse over all key/value pairs in a bucket
@@ -419,7 +419,7 @@ const maxCursorDepth = 64
 // leads back up its own path, and the descent would grow the stack forever.
 func (c *Cursor) push(ref elemRef) {
 	if len(c.stack) >= maxCursorDepth {
-		panic(fmt.Sprintf("bbolt: cursor deeper than %d pages, a branch page cycles back on its path", maxCursorDepth))
+		panic(fmt.Sprintf("gneiss: cursor deeper than %d pages, a branch page cycles back on its path", maxCursorDepth))
 	}
 	c.stack = append(c.stack, ref)
 }

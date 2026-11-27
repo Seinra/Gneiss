@@ -1,12 +1,12 @@
-package bbolt
+package gneiss
 
 import (
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/Seinra/gneiss/internal/common"
 	"github.com/stretchr/testify/require"
-	"go.etcd.io/bbolt/internal/common"
 )
 
 // TestLoadFreelistRejectsInvalidEntries is a regression test for
