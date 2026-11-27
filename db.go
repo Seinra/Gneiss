@@ -911,12 +911,21 @@ func (db *DB) close() error {
 		db.file = nil
 	}
 
-	// Close the WAL sidecar. Committed records were already fsync'd.
+	// Close the WAL sidecar. A clean close means every committed WAL record
+	// is durable in a meta page, so the sidecar is redundant: remove it so a
+	// later offline surgery or reopen never replays stale commits. Crash
+	// residue (no clean close) keeps the WAL for replay on next open.
+	// Read-only handles never replay, so their WAL (if any) stays put.
 	if db.wal != nil {
 		if err := db.wal.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("wal close: %w", err))
 		}
 		db.wal = nil
+	}
+	if !db.readOnly {
+		if err := os.Remove(db.walPath()); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, fmt.Errorf("wal remove: %w", err))
+		}
 	}
 
 	db.path = ""
