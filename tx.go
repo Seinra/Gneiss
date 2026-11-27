@@ -325,6 +325,13 @@ func (tx *Tx) rollback() {
 		return
 	}
 	if tx.writable {
+		// The meta page may have reached the file before the error. The
+		// transaction's changes are then visible, and the pages it freed
+		// must stay pending until no open read transaction can see them.
+		if tx.db.data != nil && tx.db.meta().Txid() == tx.meta.Txid() {
+			tx.close()
+			return
+		}
 		tx.db.freelist.Rollback(tx.meta.Txid())
 		// When mmap fails, the `data`, `dataref` and `datasz` may be reset to
 		// zero values, and there is no way to reload free page IDs in this case.
@@ -332,7 +339,10 @@ func (tx *Tx) rollback() {
 			if !tx.db.hasSyncedFreelist() {
 				// Reconstruct free page list by scanning the DB to get the whole free page list.
 				// Note: scanning the whole db is heavy if your db size is large in NoSyncFreeList mode.
-				tx.db.freelist.NoSyncReload(tx.db.freepages())
+				ids, ferr := tx.db.freepages()
+				if ferr == nil {
+					tx.db.freelist.NoSyncReload(ids)
+				}
 			} else {
 				// Read free page list from freelist page.
 				tx.db.freelist.Reload(tx.db.page(tx.db.meta().Freelist()))
@@ -633,6 +643,15 @@ func (tx *Tx) page(id common.Pgid) *common.Page {
 			p.FastCheck(id)
 			return p
 		}
+	}
+
+	// Page ids come from the file, so an id beyond the high-water mark is
+	// corrupt. Reject it here, before indexing into the mmap, so the
+	// failure is a recoverable panic with a clear message (like the
+	// high-water checks in node.go and bucket.go) instead of an
+	// index-out-of-range panic or an unrecoverable SIGSEGV in page().
+	if id >= tx.meta.Pgid() {
+		panic(fmt.Sprintf("pgid (%d) above high water mark (%d)", id, tx.meta.Pgid()))
 	}
 
 	// Otherwise return directly from the mmap.

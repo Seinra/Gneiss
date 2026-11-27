@@ -1,9 +1,7 @@
 package bbolt
 
 import (
-	"bytes"
 	"fmt"
-	"sort"
 
 	"go.etcd.io/bbolt/errors"
 	"go.etcd.io/bbolt/internal/common"
@@ -20,8 +18,9 @@ import (
 // and return unexpected keys and/or values. You must reposition your cursor
 // after mutating data.
 type Cursor struct {
-	bucket *Bucket
-	stack  []elemRef
+	bucket       *Bucket
+	stack        []elemRef
+	initialStack [16]elemRef
 }
 
 // Bucket returns the bucket that this cursor was created from.
@@ -182,7 +181,7 @@ func (c *Cursor) goToFirstElementOnTheStack() {
 			pgId = ref.page.BranchPageElement(uint16(ref.index)).Pgid()
 		}
 		p, n := c.bucket.pageNode(pgId)
-		c.stack = append(c.stack, elemRef{page: p, node: n, index: 0})
+		c.push(elemRef{page: p, node: n, index: 0})
 	}
 }
 
@@ -206,7 +205,7 @@ func (c *Cursor) last() {
 
 		var nextRef = elemRef{page: p, node: n}
 		nextRef.index = nextRef.count() - 1
-		c.stack = append(c.stack, nextRef)
+		c.push(nextRef)
 	}
 }
 
@@ -249,34 +248,43 @@ func (c *Cursor) next() (key []byte, value []byte, flags uint32) {
 // prev moves the cursor to the previous item in the bucket and returns its key and value.
 // If the cursor is at the beginning of the bucket then a nil key and value are returned.
 func (c *Cursor) prev() (key []byte, value []byte, flags uint32) {
-	// Attempt to move back one element until we're successful.
-	// Move up the stack as we hit the beginning of each page in our stack.
-	for i := len(c.stack) - 1; i >= 0; i-- {
-		elem := &c.stack[i]
-		if elem.index > 0 {
-			elem.index--
-			break
+	for {
+		// Attempt to move back one element until we're successful.
+		// Move up the stack as we hit the beginning of each page in our stack.
+		for i := len(c.stack) - 1; i >= 0; i-- {
+			elem := &c.stack[i]
+			if elem.index > 0 {
+				elem.index--
+				break
+			}
+			// If we've hit the beginning, we should stop moving the cursor,
+			// and stay at the first element, so that users can continue to
+			// iterate over the elements in reverse direction by calling `Next`.
+			// We should return nil in such case.
+			// Refer to https://github.com/etcd-io/bbolt/issues/733
+			if len(c.stack) == 1 {
+				c.first()
+				return nil, nil, 0
+			}
+			c.stack = c.stack[:i]
 		}
-		// If we've hit the beginning, we should stop moving the cursor,
-		// and stay at the first element, so that users can continue to
-		// iterate over the elements in reverse direction by calling `Next`.
-		// We should return nil in such case.
-		// Refer to https://github.com/etcd-io/bbolt/issues/733
-		if len(c.stack) == 1 {
-			c.first()
+
+		// If we've hit the end then return nil.
+		if len(c.stack) == 0 {
 			return nil, nil, 0
 		}
-		c.stack = c.stack[:i]
-	}
 
-	// If we've hit the end then return nil.
-	if len(c.stack) == 0 {
-		return nil, nil, 0
-	}
+		// Move down the stack to find the last element of the last leaf under this branch.
+		c.last()
 
-	// Move down the stack to find the last element of the last leaf under this branch.
-	c.last()
-	return c.keyValue()
+		// If this is an empty page (calling Delete may result in empty pages)
+		// then keep moving back to the previous page.
+		if c.stack[len(c.stack)-1].count() == 0 {
+			continue
+		}
+
+		return c.keyValue()
+	}
 }
 
 // search recursively performs a binary search against a given page/node until it finds a given key.
@@ -286,7 +294,7 @@ func (c *Cursor) search(key []byte, pgId common.Pgid) {
 		panic(fmt.Sprintf("invalid page type: %d: %x", p.Id(), p.Flags()))
 	}
 	e := elemRef{page: p, node: n}
-	c.stack = append(c.stack, e)
+	c.push(e)
 
 	// If we're on a leaf page/node then find the specific node.
 	if e.isLeaf() {
@@ -302,16 +310,7 @@ func (c *Cursor) search(key []byte, pgId common.Pgid) {
 }
 
 func (c *Cursor) searchNode(key []byte, n *node) {
-	var exact bool
-	index := sort.Search(len(n.inodes), func(i int) bool {
-		// TODO(benbjohnson): Optimize this range search. It's a bit hacky right now.
-		// sort.Search() finds the lowest index where f() != -1 but we need the highest index.
-		ret := bytes.Compare(n.inodes[i].Key(), key)
-		if ret == 0 {
-			exact = true
-		}
-		return ret != -1
-	})
+	index, exact := n.inodes.SearchExact(key)
 	if !exact && index > 0 {
 		index--
 	}
@@ -322,26 +321,14 @@ func (c *Cursor) searchNode(key []byte, n *node) {
 }
 
 func (c *Cursor) searchPage(key []byte, p *common.Page) {
-	// Binary search for the correct range.
-	inodes := p.BranchPageElements()
-
-	var exact bool
-	index := sort.Search(int(p.Count()), func(i int) bool {
-		// TODO(benbjohnson): Optimize this range search. It's a bit hacky right now.
-		// sort.Search() finds the lowest index where f() != -1 but we need the highest index.
-		ret := bytes.Compare(inodes[i].Key(), key)
-		if ret == 0 {
-			exact = true
-		}
-		return ret != -1
-	})
+	index, exact := p.SearchBranchPageElements(key)
 	if !exact && index > 0 {
 		index--
 	}
 	c.stack[len(c.stack)-1].index = index
 
 	// Recursively search to the next page.
-	c.search(key, inodes[index].Pgid())
+	c.search(key, p.BranchPageElement(uint16(index)).Pgid())
 }
 
 // nsearch searches the leaf node on the top of the stack for a key.
@@ -351,19 +338,12 @@ func (c *Cursor) nsearch(key []byte) {
 
 	// If we have a node then search its inodes.
 	if n != nil {
-		index := sort.Search(len(n.inodes), func(i int) bool {
-			return bytes.Compare(n.inodes[i].Key(), key) != -1
-		})
-		e.index = index
+		e.index = n.inodes.Search(key)
 		return
 	}
 
 	// If we have a page then search its leaf elements.
-	inodes := p.LeafPageElements()
-	index := sort.Search(int(p.Count()), func(i int) bool {
-		return bytes.Compare(inodes[i].Key(), key) != -1
-	})
-	e.index = index
+	e.index = p.SearchLeafPageElements(key)
 }
 
 // keyValue returns the key and value of the current leaf element.
@@ -429,4 +409,17 @@ func (r *elemRef) count() int {
 		return len(r.node.inodes)
 	}
 	return int(r.page.Count())
+}
+
+// maxCursorDepth bounds a descent. Every branch has at least two children, so
+// a real tree cannot be deeper than the 64 bits of a page id allow.
+const maxCursorDepth = 64
+
+// push adds a level to the stack. A deeper stack means a corrupt branch page
+// leads back up its own path, and the descent would grow the stack forever.
+func (c *Cursor) push(ref elemRef) {
+	if len(c.stack) >= maxCursorDepth {
+		panic(fmt.Sprintf("bbolt: cursor deeper than %d pages, a branch page cycles back on its path", maxCursorDepth))
+	}
+	c.stack = append(c.stack, ref)
 }

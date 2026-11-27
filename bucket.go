@@ -103,10 +103,11 @@ func (b *Bucket) Cursor() *Cursor {
 	b.tx.stats.IncCursorCount(1)
 
 	// Allocate and return a cursor.
-	return &Cursor{
+	c := &Cursor{
 		bucket: b,
-		stack:  make([]elemRef, 0),
 	}
+	c.stack = c.initialStack[:0]
+	return c
 }
 
 // Bucket retrieves a nested bucket by name.
@@ -330,16 +331,21 @@ func (b *Bucket) DeleteBucket(key []byte) (err error) {
 		return errors.ErrIncompatibleValue
 	}
 
-	// Recursively delete all child buckets.
+	// Recursively delete all child buckets. Collect the keys first, since
+	// deleting while iterating an in-memory node makes the cursor skip entries.
 	child := b.Bucket(newKey)
+	var childKeys [][]byte
 	err = child.ForEachBucket(func(k []byte) error {
-		if err := child.DeleteBucket(k); err != nil {
-			return fmt.Errorf("delete bucket: %s", err)
-		}
+		childKeys = append(childKeys, cloneBytes(k))
 		return nil
 	})
 	if err != nil {
 		return err
+	}
+	for _, k := range childKeys {
+		if err := child.DeleteBucket(k); err != nil {
+			return fmt.Errorf("delete bucket: %s", err)
+		}
 	}
 
 	// Remove cached copy.
@@ -518,6 +524,22 @@ func (b *Bucket) Get(key []byte) []byte {
 	return v
 }
 
+// writeCursor returns a cursor that uses the write cursor stack of the DB
+// again, so that Put and Delete do not grow a new stack for each key.
+// It must only be called from a writable transaction.
+func (b *Bucket) writeCursor() *Cursor {
+	b.tx.stats.IncCursorCount(1)
+	return &Cursor{bucket: b, stack: b.tx.db.writeCursorStack[:0]}
+}
+
+// releaseWriteCursor gives the stack of c back to the DB. It clears the
+// entries, so that the DB does not keep the pages and nodes of this
+// transaction alive.
+func (b *Bucket) releaseWriteCursor(c *Cursor) {
+	clear(c.stack)
+	b.tx.db.writeCursorStack = c.stack[:0]
+}
+
 // Put sets the value for a key in the bucket.
 // If the key exist then its previous value will be overwritten.
 // Supplied value must remain valid for the life of the transaction.
@@ -551,7 +573,8 @@ func (b *Bucket) Put(key []byte, value []byte) (err error) {
 	newKey := cloneBytes(key)
 
 	// Move cursor to correct position.
-	c := b.Cursor()
+	c := b.writeCursor()
+	defer b.releaseWriteCursor(c)
 	k, _, flags := c.seek(newKey)
 
 	// Return an error if there is an existing key with a bucket value.
@@ -588,7 +611,8 @@ func (b *Bucket) Delete(key []byte) (err error) {
 	}
 
 	// Move cursor to correct position.
-	c := b.Cursor()
+	c := b.writeCursor()
+	defer b.releaseWriteCursor(c)
 	k, _, flags := c.seek(key)
 
 	// Return nil if the key doesn't exist.

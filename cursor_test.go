@@ -6,16 +6,21 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"testing/quick"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	bolt "go.etcd.io/bbolt"
 	"go.etcd.io/bbolt/errors"
 	"go.etcd.io/bbolt/internal/btesting"
+	"go.etcd.io/bbolt/internal/common"
+	"go.etcd.io/bbolt/internal/guts_cli"
 )
 
 // TestCursor_RepeatOperations verifies that a cursor can continue to
@@ -629,6 +634,127 @@ func TestCursor_First_EmptyPages(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Ensure that Prev skips over empty pages in the middle of the bucket.
+func TestCursor_Prev_EmptyPages(t *testing.T) {
+	// Pin page size and scale the key count so deleting the middle keys
+	// empties whole leaf pages regardless of the host OS page size.
+	// With 8-byte keys, empty values and the default 50% fill, 1000 keys
+	// produce 11 leaf pages at 4KB; larger pages keep the same layout
+	// when the count is scaled linearly with the page size.
+	testCases := []struct {
+		pageSize int
+		nkeys    int
+	}{
+		{pageSize: 4096, nkeys: 1000},
+		{pageSize: 8192, nkeys: 2000},
+		{pageSize: 16384, nkeys: 4000},
+	}
+
+	for _, tc := range testCases {
+		t.Run(fmt.Sprintf("PageSize_%d", tc.pageSize), func(t *testing.T) {
+			db := btesting.MustCreateDBWithOption(t, &bolt.Options{PageSize: tc.pageSize})
+
+			err := db.Update(func(tx *bolt.Tx) error {
+				b, err := tx.CreateBucket([]byte("widgets"))
+				require.NoError(t, err)
+				for i := 0; i < tc.nkeys; i++ {
+					require.NoError(t, b.Put(u64tob(uint64(i)), []byte{}))
+				}
+				return nil
+			})
+			require.NoError(t, err)
+
+			// Delete the middle 60% so some pages in the middle are empty,
+			// and then iterate in reverse direction in the same transaction.
+			lo := tc.nkeys / 5
+			hi := tc.nkeys * 4 / 5
+			remain := tc.nkeys - (hi - lo)
+
+			err = db.Update(func(tx *bolt.Tx) error {
+				b := tx.Bucket([]byte("widgets"))
+				for i := lo; i < hi; i++ {
+					require.NoError(t, b.Delete(u64tob(uint64(i))))
+				}
+
+				var keys []uint64
+				c := b.Cursor()
+				for k, _ := c.Last(); k != nil; k, _ = c.Prev() {
+					keys = append(keys, binary.BigEndian.Uint64(k))
+				}
+				require.Len(t, keys, remain)
+				for i, k := range keys {
+					want := uint64(tc.nkeys - 1 - i)
+					if i >= tc.nkeys-hi {
+						want = uint64(lo - 1 - (i - (tc.nkeys - hi)))
+					}
+					require.Equal(t, want, k)
+				}
+
+				k, _ := c.Seek(u64tob(uint64(hi)))
+				require.Equal(t, uint64(hi), binary.BigEndian.Uint64(k))
+				k, _ = c.Prev()
+				require.NotNil(t, k)
+				require.Equal(t, uint64(lo-1), binary.BigEndian.Uint64(k))
+
+				return nil
+			})
+			require.NoError(t, err)
+		})
+	}
+}
+
+// A branch page whose child points back at itself must not send a cursor
+// down forever. Before the depth bound, ForEach grew the stack until the
+// process ran out of memory.
+func TestCursorPanicsOnABranchCycle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cycle.db")
+	db, err := bolt.Open(path, 0600, nil)
+	require.NoError(t, err)
+	var root common.Pgid
+	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucket([]byte("b"))
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 2000; i++ {
+			if err := b.Put([]byte(fmt.Sprintf("key-%06d", i)), make([]byte, 64)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	require.NoError(t, db.View(func(tx *bolt.Tx) error {
+		root = tx.Bucket([]byte("b")).RootPage()
+		return nil
+	}))
+	require.NoError(t, db.Close())
+
+	p, buf, err := guts_cli.ReadPage(path, uint64(root))
+	require.NoError(t, err)
+	require.True(t, p.IsBranchPage(), "the bucket needs a branch root for this test")
+	common.LoadPage(buf).BranchPageElement(0).SetPgid(root)
+	require.NoError(t, guts_cli.WritePage(path, buf))
+
+	db, err = bolt.Open(path, 0600, nil)
+	require.NoError(t, err)
+	defer db.Close()
+
+	done := make(chan any, 1)
+	go func() {
+		defer func() { done <- recover() }()
+		_ = db.View(func(tx *bolt.Tx) error {
+			return tx.Bucket([]byte("b")).ForEach(func(_, _ []byte) error { return nil })
+		})
+	}()
+	select {
+	case r := <-done:
+		require.NotNil(t, r)
+		require.True(t, strings.Contains(fmt.Sprint(r), "cycles back"), "panic: %v", r)
+	case <-time.After(10 * time.Second):
+		t.Fatal("ForEach did not stop on the cycle")
 	}
 }
 
