@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/pprof"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,25 +23,49 @@ import (
 
 var benchBucketName = []byte("bench")
 
+// putBenchKey encodes session+seq into key preserving lexicographic order.
+// 16B: session(8B bigendian) + seq(8B bigendian); 8B: seq(8B bigendian);
+// 4-7B: low 4B of seq for backward compat; smaller: bigendian truncated seq.
+// The make([]byte) buffers are already zeroed so the tail beyond the prefix stays zero.
+func putBenchKey(key []byte, session, seq uint64) {
+	switch {
+	case len(key) >= 16:
+		binary.BigEndian.PutUint64(key[:8], session)
+		binary.BigEndian.PutUint64(key[8:16], seq)
+	case len(key) >= 8:
+		binary.BigEndian.PutUint64(key[:8], seq)
+	case len(key) >= 4:
+		binary.BigEndian.PutUint32(key, uint32(seq))
+	default:
+		for i := len(key) - 1; i >= 0; i-- {
+			key[i] = byte(seq)
+			seq >>= 8
+		}
+	}
+}
+
 type benchOptions struct {
-	profileMode     string
-	writeMode       string
-	readMode        string
-	iterations      int64
-	batchSize       int64
-	keySize         int
-	valueSize       int
-	cpuProfile      string
-	memProfile      string
-	blockProfile    string
-	fillPercent     float64
-	noSync          bool
-	work            bool
-	path            string
-	goBenchOutput   bool
-	pageSize        int
-	initialMmapSize int
-	deleteFraction  float64 // Fraction of keys of last tx to delete during writes. works only with "seq-del" write mode.
+	profileMode       string
+	writeMode         string
+	readMode          string
+	iterations        int64
+	batchSize         int64
+	keySize           int
+	valueSize         int
+	cpuProfile        string
+	memProfile        string
+	blockProfile      string
+	fillPercent       float64
+	noSync            bool
+	work              bool
+	path              string
+	goBenchOutput     bool
+	pageSize          int
+	initialMmapSize   int
+	deleteFraction    float64 // Fraction of keys of last tx to delete during writes. works only with "seq-del" write mode.
+	lastN             int     // W2: number of keys per reverse last-N range. used by read-mode reverse and concurrent readers.
+	concurrentReaders int     // W13: number of concurrent last-N readers (0 disables concurrent path, 1-2 enables).
+	sessionID         uint64  // session prefix for 16B session+seq keys.
 }
 
 func (o *benchOptions) AddFlags(fs *pflag.FlagSet) {
@@ -61,6 +86,9 @@ func (o *benchOptions) AddFlags(fs *pflag.FlagSet) {
 	fs.BoolVar(&o.goBenchOutput, "gobench-output", false, "")
 	fs.IntVar(&o.pageSize, "page-size", common.DefaultPageSize, "Set page size in bytes.")
 	fs.IntVar(&o.initialMmapSize, "initial-mmap-size", 0, "Set initial mmap size in bytes for database file.")
+	fs.IntVar(&o.lastN, "last-n", 20, "")
+	fs.IntVar(&o.concurrentReaders, "concurrent-readers", 0, "")
+	fs.Uint64Var(&o.sessionID, "session-id", 0, "")
 }
 
 // Returns an error if `bench` options are not valid.
@@ -71,9 +99,23 @@ func (o *benchOptions) Validate() error {
 	}
 
 	switch o.writeMode {
-	case "seq", "rnd", "seq-nest", "rnd-nest":
+	case "seq", "rnd", "seq-nest", "rnd-nest", "seq-del":
 	default:
 		return ErrBatchInvalidWriteMode
+	}
+
+	switch o.readMode {
+	case "seq", "rnd", "reverse":
+	default:
+		return fmt.Errorf("invalid read mode: %s", o.readMode)
+	}
+
+	if o.lastN <= 0 {
+		return fmt.Errorf("last-n must be positive: %d", o.lastN)
+	}
+
+	if o.concurrentReaders < 0 || o.concurrentReaders > 2 {
+		return fmt.Errorf("concurrent-readers must be 0, 1 or 2: %d", o.concurrentReaders)
 	}
 
 	// Generate temp path if one is not passed in.
@@ -151,6 +193,30 @@ func benchFunc(cmd *cobra.Command, options *benchOptions) error {
 	}
 	db.NoSync = options.noSync
 	defer db.Close()
+
+	// W13 concurrent path lives in benchFunc (writer Update + 1-2 View last-N),
+	// not inside the single-View helpers. Output contract stays # Write / # Read.
+	if options.concurrentReaders > 0 {
+		var writeResults, readResults benchResults
+		fmt.Fprintf(cmd.ErrOrStderr(), "starting write benchmark.\n")
+		fmt.Fprintf(cmd.ErrOrStderr(), "starting read benchmark.\n")
+		if err := runConcurrentBench(cmd, db, options, &writeResults, &readResults); err != nil {
+			return fmt.Errorf("bench: concurrent: %s", err)
+		}
+		if options.goBenchOutput {
+			benchWriteName := "BenchmarkWrite"
+			benchReadName := "BenchmarkRead"
+			maxLen := max(len(benchReadName), len(benchWriteName))
+			printGoBenchResult(cmd.OutOrStdout(), writeResults, maxLen, benchWriteName)
+			printGoBenchResult(cmd.OutOrStdout(), readResults, maxLen, benchReadName)
+		} else {
+			fmt.Fprintf(cmd.OutOrStdout(), "# Write\t%v(ops)\t%v\t(%v/op)\t(%v op/sec)\n", writeResults.getCompletedOps(), writeResults.getDuration(), writeResults.opDuration(), writeResults.opsPerSecond())
+			fmt.Fprintf(cmd.OutOrStdout(), "# Read\t%v(ops)\t%v\t(%v/op)\t(%v op/sec)\n", readResults.getCompletedOps(), readResults.getDuration(), readResults.opDuration(), readResults.opsPerSecond())
+		}
+		fmt.Fprintln(cmd.OutOrStdout(), "")
+
+		return nil
+	}
 
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 
@@ -272,8 +338,8 @@ func runWritesWithSource(cmd *cobra.Command, db *gneiss.DB, options *benchOption
 				key := make([]byte, options.keySize)
 				value := make([]byte, options.valueSize)
 
-				// Write key as uint32.
-				binary.BigEndian.PutUint32(key, keySource())
+				// W1-W4: 16B session+seq bigendian parametrized by key-size.
+				putBenchKey(key, options.sessionID, uint64(keySource()))
 
 				// Insert key/value.
 				if err := b.Put(key, value); err != nil {
@@ -319,8 +385,8 @@ func runWritesDeletesWithSource(cmd *cobra.Command, db *gneiss.DB, options *benc
 				key := make([]byte, options.keySize)
 				value := make([]byte, options.valueSize)
 
-				// Write key as uint32.
-				binary.BigEndian.PutUint32(key, keySource())
+				// W1-W4: 16B session+seq bigendian parametrized by key-size.
+				putBenchKey(key, options.sessionID, uint64(keySource()))
 				InsertedKeys = append(InsertedKeys, key)
 
 				// Insert key/value.
@@ -357,7 +423,7 @@ func runWritesNestedWithSource(cmd *cobra.Command, db *gneiss.DB, options *bench
 
 			// Create bucket key.
 			name := make([]byte, options.keySize)
-			binary.BigEndian.PutUint32(name, keySource())
+			putBenchKey(name, options.sessionID, uint64(keySource()))
 
 			// Create bucket.
 			b, err := top.CreateBucketIfNotExists(name)
@@ -371,8 +437,8 @@ func runWritesNestedWithSource(cmd *cobra.Command, db *gneiss.DB, options *bench
 				var key = make([]byte, options.keySize)
 				var value = make([]byte, options.valueSize)
 
-				// Generate key as uint32.
-				binary.BigEndian.PutUint32(key, keySource())
+				// Generate session+seq key.
+				putBenchKey(key, options.sessionID, uint64(keySource()))
 
 				// Insert value into subbucket.
 				if err := b.Put(key, value); err != nil {
@@ -420,6 +486,13 @@ func runReads(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, results 
 			err = runReadsRandomNested(cmd, db, options, keys, results)
 		default:
 			err = runReadsRandom(cmd, db, options, keys, results)
+		}
+	case "reverse":
+		switch options.writeMode {
+		case "seq-nest", "rnd-nest":
+			return fmt.Errorf("reverse read mode does not support nest write modes in T2")
+		default:
+			err = runReadsReverse(db, options, results)
 		}
 	default:
 		return fmt.Errorf("invalid read mode: %s", options.readMode)
@@ -591,6 +664,155 @@ func runReadsRandomNested(cmd *cobra.Command, db *gneiss.DB, options *benchOptio
 
 		return nil
 	})
+}
+
+// runReadsReverse implements W2: reverse last-N range via Cursor Last -> Prev x N.
+// Equivalent to Seek(lastKey) -> Prev x N when lastKey is the maximum key.
+// Reuses the single-View 1s loop pattern from runReadsSequential.
+func runReadsReverse(db *gneiss.DB, options *benchOptions, results *benchResults) error {
+	return db.View(func(tx *gneiss.Tx) error {
+		t := time.Now()
+
+		for {
+			numReads := int64(0)
+			err := func() error {
+				defer func() { results.addCompletedOps(numReads) }()
+
+				b := tx.Bucket(benchBucketName)
+				if b == nil {
+					return ErrInvalidValue
+				}
+				c := b.Cursor()
+				k, v := c.Last()
+				if k == nil {
+					return ErrInvalidValue
+				}
+				for i := 0; i < options.lastN && k != nil; i++ {
+					if v == nil {
+						return ErrInvalidValue
+					}
+					numReads++
+					k, v = c.Prev()
+				}
+
+				return nil
+			}()
+
+			if err != nil {
+				return err
+			}
+
+			// Make sure we do this for at least a second.
+			if time.Since(t) >= time.Second {
+				break
+			}
+		}
+
+		return nil
+	})
+}
+
+// runConcurrentBench implements W13 in benchFunc (not in single-View helpers):
+// 1 sequential writer (Update append) + 1-2 concurrent readers (View last-N).
+// Both result sets reuse benchResults atomics. Durations share the same wall clock.
+func runConcurrentBench(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, writeResults, readResults *benchResults) error {
+	if options.profileMode == "rw" || options.profileMode == "w" || options.profileMode == "r" {
+		startProfiling(cmd, options)
+		defer stopProfiling(cmd)
+	}
+
+	writeFinish := make(chan interface{})
+	go checkProgress(writeResults, writeFinish, cmd.ErrOrStderr())
+	defer close(writeFinish)
+
+	readFinish := make(chan interface{})
+	go checkProgress(readResults, readFinish, cmd.ErrOrStderr())
+	defer close(readFinish)
+
+	t := time.Now()
+	writerDone := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < options.concurrentReaders; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			concurrentLastNReader(db, options, readResults, writerDone)
+		}()
+	}
+
+	writeErr := runConcurrentWriter(cmd, db, options, writeResults)
+	close(writerDone)
+	wg.Wait()
+
+	elapsed := time.Since(t)
+	writeResults.setDuration(elapsed)
+	readResults.setDuration(elapsed)
+
+	return writeErr
+}
+
+func runConcurrentWriter(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, results *benchResults) error {
+	var seq uint64
+	for i := int64(0); i < options.iterations; i += options.batchSize {
+		if err := db.Update(func(tx *gneiss.Tx) error {
+			b, _ := tx.CreateBucketIfNotExists(benchBucketName)
+			b.FillPercent = options.fillPercent
+
+			fmt.Fprintf(cmd.ErrOrStderr(), "Starting write iteration %d\n", i)
+			for j := int64(0); j < options.batchSize; j++ {
+				seq++
+				key := make([]byte, options.keySize)
+				value := make([]byte, options.valueSize)
+				putBenchKey(key, options.sessionID, seq)
+				if err := b.Put(key, value); err != nil {
+					return err
+				}
+				results.addCompletedOps(1)
+			}
+			fmt.Fprintf(cmd.ErrOrStderr(), "Finished write iteration %d\n", i)
+
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func concurrentLastNReader(db *gneiss.DB, options *benchOptions, results *benchResults, done <-chan struct{}) {
+	for {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		_ = db.View(func(tx *gneiss.Tx) error {
+			b := tx.Bucket(benchBucketName)
+			if b == nil {
+				return nil
+			}
+			c := b.Cursor()
+			k, v := c.Last()
+			var n int64
+			for i := 0; i < options.lastN && k != nil; i++ {
+				if v == nil {
+					k, v = c.Prev()
+					continue
+				}
+				n++
+				k, v = c.Prev()
+			}
+			if n > 0 {
+				results.addCompletedOps(n)
+			}
+			return nil
+		})
+		select {
+		case <-done:
+			return
+		default:
+		}
+	}
 }
 
 func checkProgress(results *benchResults, finishChan chan interface{}, stderr io.Writer) {

@@ -40,10 +40,18 @@ func TestBenchCommand_Run(t *testing.T) {
 	}{
 		"no-args":    {},
 		"100k count": {[]string{"--count", "100000"}},
+		// T2 small workloads: 16B session+seq keys, temp path via default --path.
+		"w1 16B point-get":   {[]string{"--count", "100", "--key-size", "16", "--value-size", "256", "--write-mode", "seq", "--read-mode", "rnd"}},
+		"w2 reverse last-10": {[]string{"--count", "100", "--key-size", "16", "--value-size", "256", "--write-mode", "seq", "--read-mode", "reverse", "--last-n", "10"}},
+		"w4 single-insert":   {[]string{"--count", "100", "--key-size", "16", "--value-size", "256", "--write-mode", "seq", "--batch-size", "1"}},
+		"w13 concurrent 1R":  {[]string{"--count", "100", "--key-size", "16", "--value-size", "256", "--batch-size", "10", "--concurrent-readers", "1", "--last-n", "10"}},
 	}
 
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
+			if testing.Short() && name == "100k count" {
+				t.Skip("skipping heavy bench in -short")
+			}
 			// Run the command.
 			rootCmd := command.NewRootCommand()
 

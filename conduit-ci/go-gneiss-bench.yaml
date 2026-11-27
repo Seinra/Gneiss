@@ -1,0 +1,54 @@
+# Gneiss bench via Conduit — Leg host-only.
+# 9p flock mata go test + skinny sin make.
+# Paridad con Leg A go-gneiss.yaml.
+# Baseline honesto: sin --no-sync.
+# Default false = sync real (T1).
+# No-gos: sin sudo/dmflakey/robustness.
+# Piden Linux+root. Sin --work.
+# Pins: toolchain en .go-version/go.mod.
+# Tracking: bench usa temp auto.
+# Sin --work no hay artefacto.
+# .private ya cubre odd/**.
+commands:
+  # probe version, no env.
+  # env miente sin GOPATH.
+  - command: "go version"
+    backend: exec
+  # gate: si no compila no se mide.
+  - command: "go build ./..."
+    backend: exec
+  # W1 read-PK 10k 16B/256B.
+  # Latencia get, baseline S4.
+  - command: "go run ./cmd/gneiss bench
+      --count 10000 --key-size 16
+      --value-size 256 --write-mode seq
+      --read-mode seq"
+    backend: exec
+  # W2 reverse last-N 10k 1KB.
+  # Reverse scan, leaf P4 futuro.
+  - command: "go run ./cmd/gneiss bench
+      --count 10000 --key-size 16
+      --value-size 1024 --write-mode seq
+      --read-mode reverse --last-n 20"
+    backend: exec
+  # W3 bulk 50k 512B batch 1000.
+  # Throughput append, acotado CI.
+  - command: "go run ./cmd/gneiss bench
+      --count 50000 --key-size 16
+      --value-size 512 --write-mode seq
+      --batch-size 1000"
+    backend: exec
+  # W4 1k txs batch 1.
+  # Commit chico sin WAL.
+  - command: "go run ./cmd/gneiss bench
+      --count 1000 --key-size 16
+      --value-size 256 --write-mode seq
+      --batch-size 1"
+    backend: exec
+  # W13 10k 1W+1R last-20.
+  # Tail latency, 2R fuera gate.
+  - command: "go run ./cmd/gneiss bench
+      --count 10000 --key-size 16
+      --value-size 512
+      --concurrent-readers 1 --last-n 20"
+    backend: exec
