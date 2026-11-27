@@ -6,7 +6,7 @@ import (
 	"io"
 	"unsafe"
 
-	"go.etcd.io/bbolt/errors"
+	"github.com/Seinra/gneiss/errors"
 )
 
 type Meta struct {

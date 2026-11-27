@@ -1,4 +1,4 @@
-package bbolt_test
+package gneiss_test
 
 import (
 	"fmt"
@@ -10,17 +10,17 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"go.etcd.io/bbolt"
-	"go.etcd.io/bbolt/internal/btesting"
-	"go.etcd.io/bbolt/internal/common"
-	"go.etcd.io/bbolt/internal/guts_cli"
+	"github.com/Seinra/gneiss"
+	"github.com/Seinra/gneiss/internal/btesting"
+	"github.com/Seinra/gneiss/internal/common"
+	"github.com/Seinra/gneiss/internal/guts_cli"
 )
 
 func TestTx_Check_CorruptPage(t *testing.T) {
 	bucketName := []byte("data")
 
 	t.Log("Creating db file.")
-	db := btesting.MustCreateDBWithOption(t, &bbolt.Options{PageSize: 4096})
+	db := btesting.MustCreateDBWithOption(t, &gneiss.Options{PageSize: 4096})
 
 	// Each page can hold roughly 20 key/values pair, so 100 such
 	// key/value pairs will consume about 5 leaf pages.
@@ -34,11 +34,11 @@ func TestTx_Check_CorruptPage(t *testing.T) {
 	victimPageId, validPageIds := corruptRandomLeafPageInBucket(t, db.DB, bucketName)
 
 	t.Log("Running consistency check.")
-	vErr := db.View(func(tx *bbolt.Tx) error {
+	vErr := db.View(func(tx *gneiss.Tx) error {
 		var cErrs []error
 
 		t.Log("Check corrupted page.")
-		errChan := tx.Check(bbolt.WithPageId(uint64(victimPageId)))
+		errChan := tx.Check(gneiss.WithPageId(uint64(victimPageId)))
 		for cErr := range errChan {
 			cErrs = append(cErrs, cErr)
 		}
@@ -47,7 +47,7 @@ func TestTx_Check_CorruptPage(t *testing.T) {
 		t.Log("Check valid pages.")
 		cErrs = cErrs[:0]
 		for _, pgId := range validPageIds {
-			errChan = tx.Check(bbolt.WithPageId(uint64(pgId)))
+			errChan = tx.Check(gneiss.WithPageId(uint64(pgId)))
 			for cErr := range errChan {
 				cErrs = append(cErrs, cErr)
 			}
@@ -67,9 +67,9 @@ func TestTx_Check_WithNestBucket(t *testing.T) {
 	parentBucketName := []byte("parentBucket")
 
 	t.Log("Creating db file.")
-	db := btesting.MustCreateDBWithOption(t, &bbolt.Options{PageSize: 4096})
+	db := btesting.MustCreateDBWithOption(t, &gneiss.Options{PageSize: 4096})
 
-	err := db.Update(func(tx *bbolt.Tx) error {
+	err := db.Update(func(tx *gneiss.Tx) error {
 		pb, bErr := tx.CreateBucket(parentBucketName)
 		if bErr != nil {
 			return bErr
@@ -104,10 +104,10 @@ func TestTx_Check_WithNestBucket(t *testing.T) {
 	bucketRootPageId := mustGetBucketRootPage(t, db.DB, parentBucketName)
 
 	t.Logf("Running consistency check starting from pageId: %d", bucketRootPageId)
-	vErr := db.View(func(tx *bbolt.Tx) error {
+	vErr := db.View(func(tx *gneiss.Tx) error {
 		var cErrs []error
 
-		errChan := tx.Check(bbolt.WithPageId(uint64(bucketRootPageId)))
+		errChan := tx.Check(gneiss.WithPageId(uint64(bucketRootPageId)))
 		for cErr := range errChan {
 			cErrs = append(cErrs, cErr)
 		}
@@ -126,7 +126,7 @@ func TestTx_Check_WithNestBucket(t *testing.T) {
 func TestTx_Check_Panic(t *testing.T) {
 	bucketName := []byte("data")
 	t.Log("Creating db file.")
-	db := btesting.MustCreateDBWithOption(t, &bbolt.Options{PageSize: 4096})
+	db := btesting.MustCreateDBWithOption(t, &gneiss.Options{PageSize: 4096})
 
 	// Each page can hold roughly 20 key/values pair, so 100 such
 	// key/value pairs will consume about 5 leaf pages.
@@ -142,9 +142,9 @@ func TestTx_Check_Panic(t *testing.T) {
 
 	require.NoError(t, db.Close())
 
-	db = btesting.MustOpenDBWithOption(t, path, &bbolt.Options{PageSize: 4096})
+	db = btesting.MustOpenDBWithOption(t, path, &gneiss.Options{PageSize: 4096})
 
-	vErr := db.View(func(tx *bbolt.Tx) error {
+	vErr := db.View(func(tx *gneiss.Tx) error {
 		errChan := tx.Check()
 		for cErr := range errChan {
 			fmt.Println("cErr", cErr)
@@ -161,7 +161,7 @@ func TestTx_Check_Panic(t *testing.T) {
 }
 
 // corruptRandomLeafPage corrupts one random leaf page.
-func corruptRandomLeafPageInBucket(t testing.TB, db *bbolt.DB, bucketName []byte) (victimPageId common.Pgid, validPageIds []common.Pgid) {
+func corruptRandomLeafPageInBucket(t testing.TB, db *gneiss.DB, bucketName []byte) (victimPageId common.Pgid, validPageIds []common.Pgid) {
 	bucketRootPageId := mustGetBucketRootPage(t, db, bucketName)
 	bucketRootPage, _, err := guts_cli.ReadPage(db.Path(), uint64(bucketRootPageId))
 	require.NoError(t, err)
@@ -192,7 +192,7 @@ func corruptRandomLeafPageInBucket(t testing.TB, db *bbolt.DB, bucketName []byte
 	return victimPageId, validPageIds
 }
 
-func corruptRootPage(t testing.TB, db *bbolt.DB, bucketName []byte) {
+func corruptRootPage(t testing.TB, db *gneiss.DB, bucketName []byte) {
 	bucketRootPageId := mustGetBucketRootPage(t, db, bucketName)
 	bucketRootPage, bucketRootPageBuf, err := guts_cli.ReadPage(db.Path(), uint64(bucketRootPageId))
 	require.NoError(t, err)
@@ -205,9 +205,9 @@ func corruptRootPage(t testing.TB, db *bbolt.DB, bucketName []byte) {
 }
 
 // mustGetBucketRootPage returns the root page for the provided bucket.
-func mustGetBucketRootPage(t testing.TB, db *bbolt.DB, bucketName []byte) common.Pgid {
+func mustGetBucketRootPage(t testing.TB, db *gneiss.DB, bucketName []byte) common.Pgid {
 	var rootPageId common.Pgid
-	_ = db.View(func(tx *bbolt.Tx) error {
+	_ = db.View(func(tx *gneiss.Tx) error {
 		b := tx.Bucket(bucketName)
 		require.NotNil(t, b)
 		rootPageId = b.RootPage()
@@ -219,7 +219,7 @@ func mustGetBucketRootPage(t testing.TB, db *bbolt.DB, bucketName []byte) common
 
 func TestTx_Check_AbandonedReceiverDoesNotLeakGoroutine(t *testing.T) {
 	bucketName := []byte("data")
-	db := btesting.MustCreateDBWithOption(t, &bbolt.Options{PageSize: 4096})
+	db := btesting.MustCreateDBWithOption(t, &gneiss.Options{PageSize: 4096})
 
 	err := db.Fill(bucketName, 1, 100,
 		func(tx int, k int) []byte { return []byte(fmt.Sprintf("%04d", k)) },
@@ -232,7 +232,7 @@ func TestTx_Check_AbandonedReceiverDoesNotLeakGoroutine(t *testing.T) {
 	// The checker must have more than one finding to report, otherwise it
 	// never blocks on a second send and there is nothing to leak.
 	var all []error
-	require.NoError(t, db.View(func(tx *bbolt.Tx) error {
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
 		for cErr := range tx.Check() {
 			all = append(all, cErr)
 		}
@@ -240,7 +240,7 @@ func TestTx_Check_AbandonedReceiverDoesNotLeakGoroutine(t *testing.T) {
 	}))
 	require.Greater(t, len(all), 1, "the corrupted db must report several errors")
 
-	vErr := db.View(func(tx *bbolt.Tx) error {
+	vErr := db.View(func(tx *gneiss.Tx) error {
 		// Take only the first error and return, leaving the rest of the
 		// channel unread.
 		cErr := <-tx.Check()
@@ -259,7 +259,7 @@ func TestTx_Check_AbandonedReceiverDoesNotLeakGoroutine(t *testing.T) {
 
 // corruptEveryLeafPageInBucket breaks the key order of every leaf page under
 // the bucket's root, so a full check reports one error per leaf page.
-func corruptEveryLeafPageInBucket(t testing.TB, db *bbolt.DB, bucketName []byte) {
+func corruptEveryLeafPageInBucket(t testing.TB, db *gneiss.DB, bucketName []byte) {
 	bucketRootPage, _, err := guts_cli.ReadPage(db.Path(), uint64(mustGetBucketRootPage(t, db, bucketName)))
 	require.NoError(t, err)
 	require.True(t, bucketRootPage.IsBranchPage())
@@ -282,7 +282,7 @@ func checkerGoroutineRunning() bool {
 	for {
 		n := runtime.Stack(buf, true)
 		if n < len(buf) {
-			return strings.Contains(string(buf[:n]), "go.etcd.io/bbolt.(*Tx).check(")
+			return strings.Contains(string(buf[:n]), "github.com/Seinra/gneiss.(*Tx).check(")
 		}
 		buf = make([]byte, 2*len(buf))
 	}
@@ -290,7 +290,7 @@ func checkerGoroutineRunning() bool {
 
 func TestOpen_NoFreelistSyncCorruptReturnsError(t *testing.T) {
 	bucketName := []byte("data")
-	db := btesting.MustCreateDBWithOption(t, &bbolt.Options{PageSize: 4096, NoFreelistSync: true})
+	db := btesting.MustCreateDBWithOption(t, &gneiss.Options{PageSize: 4096, NoFreelistSync: true})
 
 	err := db.Fill(bucketName, 1, 100,
 		func(tx int, k int) []byte { return []byte(fmt.Sprintf("%04d", k)) },
@@ -302,7 +302,7 @@ func TestOpen_NoFreelistSyncCorruptReturnsError(t *testing.T) {
 	path := db.Path()
 	require.NoError(t, db.Close())
 
-	opened, oerr := bbolt.Open(path, 0666, &bbolt.Options{PageSize: 4096, NoFreelistSync: true})
+	opened, oerr := gneiss.Open(path, 0666, &gneiss.Options{PageSize: 4096, NoFreelistSync: true})
 	require.Error(t, oerr)
 	require.Nil(t, opened)
 	require.ErrorContains(t, oerr, "freepages")
@@ -310,7 +310,7 @@ func TestOpen_NoFreelistSyncCorruptReturnsError(t *testing.T) {
 
 func TestTx_Check_CorruptBranchPageReferenceCycle(t *testing.T) {
 	bucketName := []byte("data")
-	db := btesting.MustCreateDBWithOption(t, &bbolt.Options{PageSize: 4096})
+	db := btesting.MustCreateDBWithOption(t, &gneiss.Options{PageSize: 4096})
 	require.NoError(t, db.Fill(bucketName, 1, 100,
 		func(tx int, k int) []byte { return []byte(fmt.Sprintf("%04d", k)) },
 		func(tx int, k int) []byte { return make([]byte, 100) },
@@ -325,9 +325,9 @@ func TestTx_Check_CorruptBranchPageReferenceCycle(t *testing.T) {
 	rootPage.BranchPageElement(0).SetPgid(rootPageId)
 	require.NoError(t, guts_cli.WritePage(db.Path(), rootPageBuf))
 
-	require.NoError(t, db.View(func(tx *bbolt.Tx) error {
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
 		var checkErrors []error
-		for checkErr := range tx.Check(bbolt.WithPageId(uint64(rootPageId))) {
+		for checkErr := range tx.Check(gneiss.WithPageId(uint64(rootPageId))) {
 			checkErrors = append(checkErrors, checkErr)
 		}
 		require.NotEmpty(t, checkErrors)
@@ -341,7 +341,7 @@ func TestTx_Check_CorruptBranchPageReferenceCycle(t *testing.T) {
 
 func TestTx_Check_CorruptBranchPageReferenceHighWaterMark(t *testing.T) {
 	bucketName := []byte("data")
-	db := btesting.MustCreateDBWithOption(t, &bbolt.Options{PageSize: 4096})
+	db := btesting.MustCreateDBWithOption(t, &gneiss.Options{PageSize: 4096})
 	require.NoError(t, db.Fill(bucketName, 1, 100,
 		func(tx int, k int) []byte { return []byte(fmt.Sprintf("%04d", k)) },
 		func(tx int, k int) []byte { return make([]byte, 100) },
@@ -358,9 +358,9 @@ func TestTx_Check_CorruptBranchPageReferenceHighWaterMark(t *testing.T) {
 	rootPage.BranchPageElement(0).SetPgid(hwm)
 	require.NoError(t, guts_cli.WritePage(db.Path(), rootPageBuf))
 
-	require.NoError(t, db.View(func(tx *bbolt.Tx) error {
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
 		var checkErrors []error
-		for checkErr := range tx.Check(bbolt.WithPageId(uint64(rootPageId))) {
+		for checkErr := range tx.Check(gneiss.WithPageId(uint64(rootPageId))) {
 			checkErrors = append(checkErrors, checkErr)
 		}
 		require.NotEmpty(t, checkErrors)

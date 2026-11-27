@@ -1,6 +1,6 @@
 //go:build !windows
 
-package bbolt
+package gneiss
 
 import "golang.org/x/sys/unix"
 

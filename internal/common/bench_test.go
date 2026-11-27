@@ -4,7 +4,7 @@ import (
 	"math/rand/v2"
 	"testing"
 
-	"go.etcd.io/bbolt/internal/common"
+	"github.com/Seinra/gneiss/internal/common"
 )
 
 func BenchmarkFastCheck(b *testing.B) {

@@ -8,10 +8,10 @@ formatters:
       sections:
         - standard
         - default
-        - prefix(go.etcd.io)
+        - prefix(github.com/Seinra)
     goimports:
       local-prefixes:
-        - go.etcd.io # Put imports beginning with prefix after 3rd-party packages.
+        - github.com/Seinra # group after 3rd-party imports
 issues:
   max-same-issues: 0
 linters:

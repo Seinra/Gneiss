@@ -1,4 +1,4 @@
-package bbolt
+package gneiss
 
 import (
 	"errors"
@@ -12,8 +12,8 @@ import (
 	"time"
 	"unsafe"
 
-	berrors "go.etcd.io/bbolt/errors"
-	"go.etcd.io/bbolt/internal/common"
+	berrors "github.com/Seinra/gneiss/errors"
+	"github.com/Seinra/gneiss/internal/common"
 )
 
 // Tx represents a read-only or read/write transaction on the database.

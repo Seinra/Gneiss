@@ -1,4 +1,4 @@
-package bbolt
+package gneiss
 
 import (
 	"fmt"
@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Seinra/gneiss/internal/common"
 	"github.com/stretchr/testify/require"
-	"go.etcd.io/bbolt/internal/common"
 )
 
 // TestTxPageBoundsCheck is a regression test for

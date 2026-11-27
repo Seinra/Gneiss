@@ -1,7 +1,7 @@
 package freelist
 
 import (
-	"go.etcd.io/bbolt/internal/common"
+	"github.com/Seinra/gneiss/internal/common"
 )
 
 type ReadWriter interface {

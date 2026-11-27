@@ -6,10 +6,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	bolt "go.etcd.io/bbolt"
-	"go.etcd.io/bbolt/internal/btesting"
-	"go.etcd.io/bbolt/internal/guts_cli"
-	"go.etcd.io/bbolt/internal/surgeon"
+	gneiss "github.com/Seinra/gneiss"
+	"github.com/Seinra/gneiss/internal/btesting"
+	"github.com/Seinra/gneiss/internal/guts_cli"
+	"github.com/Seinra/gneiss/internal/surgeon"
 )
 
 func TestTx_RecursivelyCheckPages_MisplacedPage(t *testing.T) {
@@ -38,7 +38,7 @@ func TestTx_RecursivelyCheckPages_MisplacedPage(t *testing.T) {
 
 	db.MustReopen()
 	db.ForceDisableStrictMode()
-	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
 		// Collect all the errors.
 		var errors []error
 		for err := range tx.Check() {
@@ -76,7 +76,7 @@ func TestTx_RecursivelyCheckPages_CorruptedLeaf(t *testing.T) {
 
 	db.MustReopen()
 	db.ForceDisableStrictMode()
-	require.NoError(t, db.Update(func(tx *bolt.Tx) error {
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
 		// Collect all the errors.
 		var errors []error
 		for err := range tx.Check() {
@@ -121,7 +121,7 @@ func TestTx_RecursivelyCheckPages_LoweredSeparator(t *testing.T) {
 
 	db.MustReopen()
 	db.ForceDisableStrictMode()
-	require.NoError(t, db.View(func(tx *bolt.Tx) error {
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
 		var errors []error
 		for err := range tx.Check() {
 			errors = append(errors, err)

@@ -1,4 +1,4 @@
-module go.etcd.io/bbolt
+module github.com/Seinra/gneiss
 
 go 1.27
 

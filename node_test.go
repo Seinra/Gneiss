@@ -1,10 +1,10 @@
-package bbolt
+package gneiss
 
 import (
 	"testing"
 	"unsafe"
 
-	"go.etcd.io/bbolt/internal/common"
+	"github.com/Seinra/gneiss/internal/common"
 )
 
 // Ensure that a node can insert a key/value.

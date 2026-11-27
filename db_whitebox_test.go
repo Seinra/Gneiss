@@ -1,4 +1,4 @@
-package bbolt
+package gneiss
 
 import (
 	"fmt"
@@ -9,8 +9,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"go.etcd.io/bbolt/errors"
-	"go.etcd.io/bbolt/internal/common"
+	"github.com/Seinra/gneiss/errors"
+	"github.com/Seinra/gneiss/internal/common"
 )
 
 func TestOpenWithPreLoadFreelist(t *testing.T) {

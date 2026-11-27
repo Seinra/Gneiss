@@ -1,12 +1,12 @@
-package bbolt
+package gneiss
 
 import (
 	"bytes"
 	"fmt"
 	"unsafe"
 
-	"go.etcd.io/bbolt/errors"
-	"go.etcd.io/bbolt/internal/common"
+	"github.com/Seinra/gneiss/errors"
+	"github.com/Seinra/gneiss/internal/common"
 )
 
 const (

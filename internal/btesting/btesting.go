@@ -12,7 +12,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	bolt "go.etcd.io/bbolt"
+	gneiss "github.com/Seinra/gneiss"
 )
 
 var statsFlag = flag.Bool("stats", false, "show performance stats")
@@ -24,11 +24,11 @@ const (
 	TestEnableStrictMode = "TEST_ENABLE_STRICT_MODE"
 )
 
-// DB is a test wrapper for bolt.DB.
+// DB is a test wrapper for gneiss.DB.
 type DB struct {
-	*bolt.DB
+	*gneiss.DB
 	f string
-	o *bolt.Options
+	o *gneiss.Options
 	t testing.TB
 }
 
@@ -38,32 +38,32 @@ func MustCreateDB(t testing.TB) *DB {
 }
 
 // MustCreateDBWithOption returns a new, open DB at a temporary location with given options.
-func MustCreateDBWithOption(t testing.TB, o *bolt.Options) *DB {
+func MustCreateDBWithOption(t testing.TB, o *gneiss.Options) *DB {
 	f := filepath.Join(t.TempDir(), "db")
 	return MustOpenDBWithOption(t, f, o)
 }
 
-func MustOpenDBWithOption(t testing.TB, f string, o *bolt.Options) *DB {
+func MustOpenDBWithOption(t testing.TB, f string, o *gneiss.Options) *DB {
 	db, err := OpenDBWithOption(t, f, o)
 	require.NoError(t, err)
 	require.NotNil(t, db)
 	return db
 }
 
-func OpenDBWithOption(t testing.TB, f string, o *bolt.Options) (*DB, error) {
+func OpenDBWithOption(t testing.TB, f string, o *gneiss.Options) (*DB, error) {
 	t.Logf("Opening bbolt DB at: %s", f)
 	if o == nil {
-		o = bolt.DefaultOptions
+		o = gneiss.DefaultOptions
 	}
 
-	freelistType := bolt.FreelistArrayType
-	if env := os.Getenv(TestFreelistType); env == string(bolt.FreelistMapType) {
-		freelistType = bolt.FreelistMapType
+	freelistType := gneiss.FreelistArrayType
+	if env := os.Getenv(TestFreelistType); env == string(gneiss.FreelistMapType) {
+		freelistType = gneiss.FreelistMapType
 	}
 
 	o.FreelistType = freelistType
 
-	db, err := bolt.Open(f, 0600, o)
+	db, err := gneiss.Open(f, 0600, o)
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +114,7 @@ func (db *DB) MustDeleteFile() {
 	require.NoError(db.t, err)
 }
 
-func (db *DB) SetOptions(o *bolt.Options) {
+func (db *DB) SetOptions(o *gneiss.Options) {
 	db.o = o
 }
 
@@ -124,7 +124,7 @@ func (db *DB) MustReopen() {
 		panic("Please call Close() before MustReopen()")
 	}
 	db.t.Logf("Reopening bbolt DB at: %s", db.f)
-	indb, err := bolt.Open(db.Path(), 0600, db.o)
+	indb, err := gneiss.Open(db.Path(), 0600, db.o)
 	require.NoError(db.t, err)
 	db.DB = indb
 	db.strictModeEnabledDefault()
@@ -132,7 +132,7 @@ func (db *DB) MustReopen() {
 
 // MustCheck runs a consistency check on the database and panics if any errors are found.
 func (db *DB) MustCheck() {
-	err := db.View(func(tx *bolt.Tx) error {
+	err := db.View(func(tx *gneiss.Tx) error {
 		// Collect all the errors.
 		var errors []error
 		for err := range tx.Check() {
@@ -171,7 +171,7 @@ func (db *DB) Fill(bucket []byte, numTx int, numKeysPerTx int,
 	keyGen func(tx int, key int) []byte,
 	valueGen func(tx int, key int) []byte) error {
 	for tr := 0; tr < numTx; tr++ {
-		err := db.Update(func(tx *bolt.Tx) error {
+		err := db.Update(func(tx *gneiss.Tx) error {
 			b, _ := tx.CreateBucketIfNotExists(bucket)
 			for i := 0; i < numKeysPerTx; i++ {
 				if err := b.Put(keyGen(tr, i), valueGen(tr, i)); err != nil {
@@ -194,7 +194,7 @@ func (db *DB) Path() string {
 // CopyTempFile copies a database to a temporary file.
 func (db *DB) CopyTempFile() {
 	path := filepath.Join(db.t.TempDir(), "db.copy")
-	err := db.View(func(tx *bolt.Tx) error {
+	err := db.View(func(tx *gneiss.Tx) error {
 		return tx.CopyFile(path, 0600)
 	})
 	require.NoError(db.t, err)

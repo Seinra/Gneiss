@@ -1,10 +1,10 @@
-package bbolt
+package gneiss
 
 import (
 	"testing"
 
-	"go.etcd.io/bbolt/internal/common"
-	"go.etcd.io/bbolt/internal/freelist"
+	"github.com/Seinra/gneiss/internal/common"
+	"github.com/Seinra/gneiss/internal/freelist"
 )
 
 func TestTx_allocatePageStats(t *testing.T) {
