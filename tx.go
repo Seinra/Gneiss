@@ -14,6 +14,7 @@ import (
 
 	berrors "github.com/Seinra/gneiss/errors"
 	"github.com/Seinra/gneiss/internal/common"
+	"github.com/Seinra/gneiss/internal/wal"
 )
 
 // Tx represents a read-only or read/write transaction on the database.
@@ -572,6 +573,14 @@ func (tx *Tx) write() error {
 		}
 	}
 
+	// R1 WAL sidecar (S1): append the dirty page images before the data
+	// fsync. Durability order is data → WAL+fsync → meta+fsync, so the
+	// commit record (written in writeMeta) can always resurrect these
+	// pages.
+	if err := tx.appendWAL(pages); err != nil {
+		return err
+	}
+
 	// Ignore file sync if flag is set on DB.
 	if !tx.db.NoSync || common.IgnoreNoSync {
 		// gofail: var beforeSyncDataPages struct{}
@@ -601,6 +610,30 @@ func (tx *Tx) write() error {
 	return nil
 }
 
+// appendWAL records the dirty page images of this transaction in the WAL
+// sidecar. Append copies bytes synchronously, so page buffers recycled by
+// write after this returns are safe. A nil WAL (read-only handle) is a
+// no-op.
+func (tx *Tx) appendWAL(pages common.Pages) error {
+	if tx.db.wal == nil {
+		return nil
+	}
+	images := make([]wal.PageEntry, 0, len(pages))
+	for _, dirty := range pages {
+		pageLength := (uint64(dirty.Overflow()) + 1) * uint64(tx.db.pageSize)
+		images = append(images, wal.PageEntry{
+			Pgid:     uint64(dirty.Id()),
+			Overflow: uint32(dirty.Overflow()),
+			Bytes:    common.UnsafeByteSlice(unsafe.Pointer(dirty), 0, 0, int(pageLength)),
+		})
+	}
+	if err := tx.db.wal.Append(uint64(tx.meta.Txid()), images); err != nil {
+		tx.db.Logger().Errorf("wal append failed, txid: %d: %v", tx.meta.Txid(), err)
+		return err
+	}
+	return nil
+}
+
 // writeMeta writes the meta to the disk.
 func (tx *Tx) writeMeta() error {
 	// gofail: var beforeWriteMetaError string
@@ -611,6 +644,16 @@ func (tx *Tx) writeMeta() error {
 	buf := make([]byte, tx.db.pageSize)
 	p := tx.db.pageInBuffer(buf, 0)
 	tx.meta.Write(p)
+
+	// R1 WAL sidecar (S1): the commit record (raw meta page bytes) plus
+	// the WAL fsync precede the meta write. Order: data → WAL+fsync →
+	// meta+fsync. NoSync governs both files: when set, neither fsyncs.
+	if tx.db.wal != nil {
+		if err := tx.db.wal.Commit(uint64(tx.meta.Txid()), buf); err != nil {
+			lg.Errorf("wal commit failed, txid: %d: %v", tx.meta.Txid(), err)
+			return err
+		}
+	}
 
 	// Write the meta page to file.
 	tx.db.metalock.Lock()
