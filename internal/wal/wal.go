@@ -414,6 +414,16 @@ func (writer *Writer) Commit(transactionID uint64, metaPage []byte) error {
 	return nil
 }
 
+// SetDoSync updates whether Commit fsyncs. DB.NoSync is mutable after
+// Open, so Tx.writeMeta refreshes it from the current DB flag before every
+// commit. All commits run under the database writer lock, so the check and
+// the Commit that follows it are atomic with respect to other commits.
+func (writer *Writer) SetDoSync(doSync bool) {
+	writer.mutex.Lock()
+	defer writer.mutex.Unlock()
+	writer.doSync = doSync
+}
+
 // MarkSafeUpTo records the transaction ID up to which the WAL may later be
 // truncated. It performs no I/O by design (passive checkpoint mark, C2).
 func (writer *Writer) MarkSafeUpTo(transactionID uint64) {

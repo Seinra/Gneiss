@@ -25,6 +25,7 @@ import (
 	berrors "github.com/Seinra/gneiss/errors"
 	"github.com/Seinra/gneiss/internal/btesting"
 	"github.com/Seinra/gneiss/internal/common"
+	"github.com/Seinra/gneiss/internal/wal"
 )
 
 // pageSize is the size of one page in the data file.
@@ -1533,6 +1534,75 @@ func TestDB_BatchTime(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestDB_Batch_GroupCommit_Pin locks R5 T2 S1+S4 opción A (Batch existente +
+// WAL-aware): N Batch calls share one grouped Update (same Tx ID), the group
+// appends exactly 1 WAL commit record (cero cambio formato), and a runtime
+// NoSync toggle governs both files without error or data loss.
+func TestDB_Batch_GroupCommit_Pin(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, err := tx.CreateBucket([]byte("widgets"))
+		return err
+	}))
+
+	const size = 3
+	db.MaxBatchSize = size
+	db.MaxBatchDelay = time.Hour
+
+	walPath := db.Path() + ".wal"
+	pageSize := db.Info().PageSize
+	countCommitted := func() int {
+		records, err := wal.ReadCommitted(walPath, pageSize)
+		require.NoError(t, err)
+		return len(records)
+	}
+
+	runGrouped := func(base uint64) []int {
+		ch := make(chan error, size)
+		ids := make([]int, size)
+		var mu sync.Mutex
+		put := func(i int) {
+			ch <- db.Batch(func(tx *gneiss.Tx) error {
+				mu.Lock()
+				ids[i] = tx.ID()
+				mu.Unlock()
+				return tx.Bucket([]byte("widgets")).Put(u64tob(base+uint64(i)), []byte{})
+			})
+		}
+		for i := 0; i < size-1; i++ {
+			go put(i)
+		}
+		time.Sleep(10 * time.Millisecond)
+		go put(size - 1)
+		for i := 0; i < size; i++ {
+			require.NoError(t, <-ch)
+		}
+		return ids
+	}
+
+	before := countCommitted()
+	ids := runGrouped(1)
+	require.Equal(t, ids[0], ids[1], "grouped batch must share one tx")
+	require.Equal(t, ids[0], ids[2], "grouped batch must share one tx")
+	require.Equal(t, 1, countCommitted()-before, "one group must append exactly 1 WAL commit record")
+
+	// Runtime NoSync toggle (mutable after Open) governs both files.
+	db.NoSync = true
+	beforeNoSync := countCommitted()
+	idsNoSync := runGrouped(100)
+	require.Equal(t, idsNoSync[0], idsNoSync[1])
+	require.Equal(t, idsNoSync[0], idsNoSync[2])
+	require.Equal(t, 1, countCommitted()-beforeNoSync, "NoSync group must still append exactly 1 WAL commit record")
+
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		b := tx.Bucket([]byte("widgets"))
+		for _, k := range []uint64{1, 2, 3, 100, 101, 102} {
+			require.NotNil(t, b.Get(u64tob(k)), "key %d missing", k)
+		}
+		return nil
+	}))
 }
 
 // TestDBUnmap verifes that `dataref`, `data` and `datasz` must be reset

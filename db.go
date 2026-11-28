@@ -85,16 +85,28 @@ type DB struct {
 	// syscall.MAP_POPULATE on Linux 2.6.23+ for sequential read-ahead.
 	MmapFlags int
 
-	// MaxBatchSize is the maximum size of a batch. Default value is
-	// copied from DefaultMaxBatchSize in Open.
+	// MaxBatchSize is the maximum number of Batch calls grouped into one
+	// commit (R5 group-commit knob, S1+S4, opción A WAL-aware). Default
+	// value is copied from DefaultMaxBatchSize in Open.
+	//
+	// A grouped batch runs all its functions in a single Update, so it
+	// pays exactly 1 WAL-fsync + 1 meta-fsync when sync is enabled (0
+	// when DB.NoSync is set, which governs both files) and appends exactly
+	// 1 WAL commit record per group with no format change. Larger values
+	// raise throughput; smaller values lower latency.
 	//
 	// If <=0, disables batching.
 	//
 	// Do not change concurrently with calls to Batch.
 	MaxBatchSize int
 
-	// MaxBatchDelay is the maximum delay before a batch starts.
-	// Default value is copied from DefaultMaxBatchDelay in Open.
+	// MaxBatchDelay is the maximum delay before a batch starts (R5
+	// group-commit knob, S1+S4, opción A WAL-aware). Default value is
+	// copied from DefaultMaxBatchDelay in Open.
+	//
+	// Together with MaxBatchSize it bounds how long the batch leader
+	// waits for followers: the batch never holds the writer lock while
+	// waiting, and the metalock/mmaplock order is unchanged.
 	//
 	// If <=0, effectively disables batching.
 	//
@@ -661,6 +673,10 @@ func (db *DB) CheckpointWAL() error {
 	if db.rwtx != nil {
 		return fmt.Errorf("wal checkpoint: active write transaction")
 	}
+	// DB.NoSync is mutable after Open; keep the explicit truncate sync
+	// consistent with the current flag (hot-path commits refresh it in
+	// Tx.writeMeta before every WAL Commit).
+	db.wal.SetDoSync(!db.NoSync || common.IgnoreNoSync)
 	return db.wal.Truncate(db.wal.SafeUpTo())
 }
 
@@ -1248,6 +1264,13 @@ func (db *DB) View(fn func(*Tx) error) error {
 // This means that Batch function side effects must be idempotent and
 // take permanent effect only after a successful return is seen in
 // caller.
+//
+// R5 group-commit (S1+S4, opción A WAL-aware): the grouped calls run in
+// one Update, so the group pays exactly 1 WAL-fsync + 1 meta-fsync when
+// sync is enabled (0 when DB.NoSync is set, which governs both files)
+// and appends exactly 1 WAL commit record per group with no format
+// change. The batch never holds the writer lock while waiting for
+// followers, and the metalock/mmaplock order is unchanged.
 //
 // The maximum batch size and delay can be adjusted with DB.MaxBatchSize
 // and DB.MaxBatchDelay, respectively.
