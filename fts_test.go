@@ -1,0 +1,264 @@
+package gneiss_test
+
+import (
+	"errors"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	gneiss "github.com/Seinra/gneiss"
+	gerr "github.com/Seinra/gneiss/errors"
+)
+
+func openFTSTestDB(t *testing.T) (*gneiss.DB, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "fts.db")
+	db, err := gneiss.Open(path, 0600, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	return db, path
+}
+
+func ftsRowIDs(results []gneiss.FTSResult) []uint64 {
+	ids := make([]uint64, 0, len(results))
+	for _, r := range results {
+		ids = append(ids, r.RowID)
+	}
+	return ids
+}
+
+func TestFTSRoundtrip(t *testing.T) {
+	db, _ := openFTSTestDB(t)
+	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
+
+	docs := map[uint64]string{
+		1: "hello world",
+		2: "hello gneiss",
+		3: "unrelated text here",
+	}
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		for id, text := range docs {
+			if err := tx.FTSIndex([]byte("docs"), id, text); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+
+	cases := []struct {
+		name  string
+		query string
+		want  []uint64
+	}{
+		{name: "shared term matches both", query: "hello", want: []uint64{1, 2}},
+		{name: "unique term matches one", query: "world", want: []uint64{1}},
+		{name: "case-insensitive", query: "HELLO", want: []uint64{1, 2}},
+		{name: "separator splits query", query: "hello-world", want: []uint64{1, 2}},
+		{name: "unknown term matches none", query: "missing", want: []uint64{}},
+		{name: "empty query matches none", query: "", want: []uint64{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []gneiss.FTSResult
+			require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+				var err error
+				got, err = tx.FTSSearch([]byte("docs"), tc.query)
+				return err
+			}))
+			require.ElementsMatch(t, tc.want, ftsRowIDs(got))
+		})
+	}
+}
+
+func TestFTSDeletePrunesPostings(t *testing.T) {
+	db, _ := openFTSTestDB(t)
+	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 1, "alpha beta"))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 2, "alpha beta"))
+
+	require.NoError(t, db.FTSDelete([]byte("docs"), 1))
+
+	got, err := db.FTSSearch([]byte("docs"), "alpha")
+	require.NoError(t, err)
+	require.Equal(t, []uint64{2}, ftsRowIDs(got))
+
+	// Deleting the last posting prunes the term key itself.
+	require.NoError(t, db.FTSDelete([]byte("docs"), 2))
+	got, err = db.FTSSearch([]byte("docs"), "alpha")
+	require.NoError(t, err)
+	require.Empty(t, got)
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		terms := tx.Bucket([]byte("_fts_docs_terms"))
+		require.NotNil(t, terms)
+		require.Nil(t, terms.Get([]byte("alpha")))
+		require.Nil(t, terms.Get([]byte("beta")))
+		return nil
+	}))
+
+	// Deleting an unknown rowid is idempotent.
+	require.NoError(t, db.FTSDelete([]byte("docs"), 99))
+}
+
+func TestFTSBM25OrdersByTF(t *testing.T) {
+	db, _ := openFTSTestDB(t)
+	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 1, "dog cat"))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 2, "dog dog dog cat"))
+
+	got, err := db.FTSSearch([]byte("docs"), "dog")
+	require.NoError(t, err)
+	require.Equal(t, []uint64{2, 1}, ftsRowIDs(got))
+	require.Greater(t, got[0].Score, got[1].Score)
+}
+
+func TestFTSTieBreaksByRowID(t *testing.T) {
+	db, _ := openFTSTestDB(t)
+	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 11, "same same"))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 10, "same same"))
+
+	got, err := db.FTSSearch([]byte("docs"), "same")
+	require.NoError(t, err)
+	require.Equal(t, []uint64{10, 11}, ftsRowIDs(got))
+}
+
+func TestFTSReindexReplaces(t *testing.T) {
+	db, _ := openFTSTestDB(t)
+	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 1, "apple"))
+
+	require.NoError(t, db.FTSIndex([]byte("docs"), 1, "orange"))
+
+	got, err := db.FTSSearch([]byte("docs"), "apple")
+	require.NoError(t, err)
+	require.Empty(t, got)
+	got, err = db.FTSSearch([]byte("docs"), "orange")
+	require.NoError(t, err)
+	require.Equal(t, []uint64{1}, ftsRowIDs(got))
+}
+
+func TestFTSCJKLimitation(t *testing.T) {
+	// LIMITACIÓN DOCUMENTADA (MVP): el tokenizer solo reconoce
+	// alfanumérico ASCII + lowercase; los bytes no-ASCII (CJK, acentos)
+	// actúan como separadores, así que este texto no produce tokens y
+	// nunca matchea. Follow-up: tokenizer unicode.
+	db, _ := openFTSTestDB(t)
+	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 1, "日本語テスト"))
+
+	got, err := db.FTSSearch([]byte("docs"), "日本語")
+	require.NoError(t, err)
+	require.Empty(t, got)
+}
+
+func TestFTSPersistAndCheck(t *testing.T) {
+	db, path := openFTSTestDB(t)
+	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 1, "persistent hello"))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 2, "hello again hello"))
+	require.NoError(t, db.Close())
+
+	db2, err := gneiss.Open(path, 0600, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db2.Close() })
+
+	got, err := db2.FTSSearch([]byte("docs"), "hello")
+	require.NoError(t, err)
+	require.Equal(t, []uint64{2, 1}, ftsRowIDs(got))
+
+	require.NoError(t, db2.View(func(tx *gneiss.Tx) error {
+		for chkErr := range tx.Check() {
+			return chkErr
+		}
+		return nil
+	}))
+}
+
+func TestFTSMissingIndexFailsClosed(t *testing.T) {
+	db, _ := openFTSTestDB(t)
+
+	err := db.FTSIndex([]byte("nope"), 1, "hello")
+	require.True(t, errors.Is(err, gerr.ErrBucketNotFound), "expected ErrBucketNotFound, got %v", err)
+
+	err = db.FTSDelete([]byte("nope"), 1)
+	require.True(t, errors.Is(err, gerr.ErrBucketNotFound), "expected ErrBucketNotFound, got %v", err)
+
+	_, err = db.FTSSearch([]byte("nope"), "hello")
+	require.True(t, errors.Is(err, gerr.ErrBucketNotFound), "expected ErrBucketNotFound, got %v", err)
+}
+
+func TestFTSWriteInReadTxFails(t *testing.T) {
+	db, _ := openFTSTestDB(t)
+	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
+
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		err := tx.FTSIndex([]byte("docs"), 1, "hello")
+		require.True(t, errors.Is(err, gerr.ErrTxNotWritable), "expected ErrTxNotWritable, got %v", err)
+		err = tx.FTSDelete([]byte("docs"), 1)
+		require.True(t, errors.Is(err, gerr.ErrTxNotWritable), "expected ErrTxNotWritable, got %v", err)
+		return nil
+	}))
+}
+
+func TestFTSAtomicWithAppPut(t *testing.T) {
+	db, _ := openFTSTestDB(t)
+	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
+
+	// El índice es explícito: el app escribe su dato y el FTS en la
+	// misma tx, así ambos son atómicos sin auto-trigger en el write path.
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		b, err := tx.CreateBucketIfNotExists([]byte("app"))
+		if err != nil {
+			return err
+		}
+		if err := b.Put([]byte("user:1"), []byte("hello world")); err != nil {
+			return err
+		}
+		return tx.FTSIndex([]byte("docs"), 1, "hello world")
+	}))
+
+	got, err := db.FTSSearch([]byte("docs"), "hello")
+	require.NoError(t, err)
+	require.Equal(t, []uint64{1}, ftsRowIDs(got))
+}
+
+// TestFTSMalformedPostingsFailClosed pins the fail-closed decode branches
+// (ftsDecodePostings rowid/tf): hand-corrupted posting bytes must surface
+// an error from Search, never a panic and never silent garbage.
+func TestFTSMalformedPostingsFailClosed(t *testing.T) {
+	db, _ := openFTSTestDB(t)
+	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 1, "alpha beta"))
+
+	// Corrupt every term posting with undecodable bytes (0xFF alone is not
+	// a complete uvarint). Collect keys first: no mutation mid-iteration.
+	var keys [][]byte
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		terms := tx.Bucket([]byte("_fts_docs_terms"))
+		require.NotNil(t, terms)
+		return terms.ForEach(func(k, v []byte) error {
+			keys = append(keys, append([]byte(nil), k...))
+			return nil
+		})
+	}))
+	require.NotEmpty(t, keys, "expected at least one indexed term")
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		terms := tx.Bucket([]byte("_fts_docs_terms"))
+		for _, k := range keys {
+			if err := terms.Put(k, []byte{0xff}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+
+	var serr error
+	require.NotPanics(t, func() {
+		_ = db.View(func(tx *gneiss.Tx) error {
+			_, serr = tx.FTSSearch([]byte("docs"), "alpha")
+			return nil
+		})
+	})
+	require.Error(t, serr, "corrupt postings must fail closed with an error")
+}
