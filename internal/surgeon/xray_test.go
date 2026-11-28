@@ -1,6 +1,7 @@
 package surgeon_test
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/Seinra/gneiss/internal/btesting"
 	"github.com/Seinra/gneiss/internal/common"
 	"github.com/Seinra/gneiss/internal/guts_cli"
+	"github.com/Seinra/gneiss/internal/pagecodec"
 	"github.com/Seinra/gneiss/internal/surgeon"
 )
 
@@ -156,4 +158,38 @@ func TestFindPathsToKey_Bucket(t *testing.T) {
 	assert.NoError(t, err)
 	assert.GreaterOrEqual(t, subBucket, p.LeafPageElement(0).Key())
 	assert.LessOrEqual(t, subBucket, p.LeafPageElement(p.Count()-1).Key())
+}
+
+// TestFindPathsToKey_CompressedLeaf (S2): xray must traverse encoded leaves
+// and report the page that really holds the key, with decoded boundaries.
+func TestFindPathsToKey_CompressedLeaf(t *testing.T) {
+	bucketName := []byte("data")
+	path := mustCreateCompressedDB(t, bucketName, 500)
+	firstEncodedLeaf(t, path, bucketName)
+
+	key := []byte("key-000007")
+	navigator := surgeon.NewXRay(path)
+	paths, err := navigator.FindPathsToKey(key)
+	require.NoError(t, err)
+	require.NotEmpty(t, paths, "xray must find the key on a compressed image")
+
+	leaf := paths[0][len(paths[0])-1]
+	p, buf, err := guts_cli.ReadPage(path, uint64(leaf))
+	require.NoError(t, err)
+	require.True(t, p.IsLeafPage())
+	// Raw bytes are a frame; decode through the same seam the library
+	// uses and pin real values, not garbage.
+	require.True(t, pagecodec.IsEncoded(buf[int(common.PageHeaderSize):]))
+	dp, _, err := pagecodec.DecodeIfLeafPage(p, buf)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, key, dp.LeafPageElement(0).Key())
+	require.LessOrEqual(t, key, dp.LeafPageElement(dp.Count()-1).Key())
+	found := false
+	for i := uint16(0); i < dp.Count(); i++ {
+		if bytes.Equal(dp.LeafPageElement(i).Key(), key) {
+			found = true
+			require.Equal(t, f1CompressedValue(7), dp.LeafPageElement(i).Value())
+		}
+	}
+	require.True(t, found, "decoded leaf must contain the exact key")
 }

@@ -195,7 +195,7 @@ func (tx *Tx) recursivelyCheckBucketPage(
 			// the recursive call reports them as out of bounds errors.
 			var childFirstKey []byte
 			if elem.Pgid() < hwm {
-				childFirstKey = firstKey(tx.page(elem.Pgid()))
+				childFirstKey = firstKey(b, tx.page(elem.Pgid()))
 			}
 			verifyKeyOrder(elem.Pgid(), "branch", i, elem.Key(), runningMin, maxKeyOpen, childFirstKey, ch, keyToString, pagesStack)
 
@@ -208,9 +208,14 @@ func (tx *Tx) recursivelyCheckBucketPage(
 		}
 		return maxKeyInSubtree
 	case p.IsLeafPage():
+		dp, derr := DecodeIfLeafPage(b, p)
+		if derr != nil {
+			ch <- derr
+			return nil
+		}
 		runningMin := minKeyClosed
-		for i := range p.LeafPageElements() {
-			elem := p.LeafPageElement(uint16(i))
+		for i := range dp.LeafPageElements() {
+			elem := dp.LeafPageElement(uint16(i))
 			verifyKeyOrder(pgId, "leaf", i, elem.Key(), runningMin, maxKeyOpen, nil, ch, keyToString, pagesStack)
 			runningMin = elem.Key()
 
@@ -222,8 +227,8 @@ func (tx *Tx) recursivelyCheckBucketPage(
 				}
 			}
 		}
-		if p.Count() > 0 {
-			return p.LeafPageElement(p.Count() - 1).Key()
+		if dp.Count() > 0 {
+			return dp.LeafPageElement(dp.Count() - 1).Key()
 		}
 	default:
 		ch <- fmt.Errorf("unexpected page type (flags: %x) for pgId:%d", p.Flags(), pgId)
@@ -339,14 +344,21 @@ func (hexKvStringer) ValueToString(value []byte) string {
 	return hex.EncodeToString(value)
 }
 
-func firstKey(p *common.Page) []byte {
-	switch {
-	case p.Count() == 0:
+func firstKey(bucket *Bucket, p *common.Page) []byte {
+	dp, err := DecodeIfLeafPage(bucket, p)
+	if err != nil {
+		// Fail closed downstream: the recursive walk decodes the same page
+		// and reports the corruption there, so return nil here and skip only
+		// the separator pre-check.
 		return nil
-	case p.IsBranchPage():
-		return p.BranchPageElement(0).Key()
-	case p.IsLeafPage():
-		return p.LeafPageElement(0).Key()
+	}
+	switch {
+	case dp.Count() == 0:
+		return nil
+	case dp.IsBranchPage():
+		return dp.BranchPageElement(0).Key()
+	case dp.IsLeafPage():
+		return dp.LeafPageElement(0).Key()
 	}
 	return nil
 }

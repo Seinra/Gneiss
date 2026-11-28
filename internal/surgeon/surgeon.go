@@ -5,6 +5,7 @@ import (
 
 	"github.com/Seinra/gneiss/internal/common"
 	"github.com/Seinra/gneiss/internal/guts_cli"
+	"github.com/Seinra/gneiss/internal/pagecodec"
 )
 
 func CopyPage(path string, srcPage common.Pgid, target common.Pgid) error {
@@ -44,7 +45,15 @@ func ClearPageElements(path string, pgId common.Pgid, start, end int, abandonFre
 		return false, fmt.Errorf("can't clear elements in %q page", p.Typ())
 	}
 
-	elementCnt := int(p.Count())
+	// Encoded leaves decode to a heap image so indices address real
+	// elements; corrupt frames fail closed instead of scrambling the frame.
+	dp, dbuf, derr := pagecodec.DecodeIfLeafPage(p, buf)
+	if derr != nil {
+		return false, fmt.Errorf("decode leaf frame failed: %w", derr)
+	}
+	wasEncoded := dp != p
+
+	elementCnt := int(dp.Count())
 
 	if elementCnt == 0 {
 		return false, nil
@@ -66,43 +75,68 @@ func ClearPageElements(path string, pgId common.Pgid, start, end int, abandonFre
 		return false, fmt.Errorf("invalid: the start index (%d) is equal to the end index (%d)", start, end)
 	}
 
-	preOverflow := p.Overflow()
+	preOverflow := dp.Overflow()
 
 	var (
 		dataWritten uint32
 	)
-	if end == int(p.Count()) || end == -1 {
-		inodes := common.ReadInodeFromPage(p)
+	if end == int(dp.Count()) || end == -1 {
+		inodes := common.ReadInodeFromPage(dp)
 		inodes = inodes[:start]
 
-		p.SetCount(uint16(start))
+		dp.SetCount(uint16(start))
 		// no need to write inode & data again, we just need to get
 		// the data size which will be kept.
-		dataWritten = common.UsedSpaceInPage(inodes, p)
+		dataWritten = common.UsedSpaceInPage(inodes, dp)
 	} else {
-		inodes := common.ReadInodeFromPage(p)
+		inodes := common.ReadInodeFromPage(dp)
 		inodes = append(inodes[:start], inodes[end:]...)
 
-		p.SetCount(uint16(len(inodes)))
-		dataWritten = common.WriteInodeToPage(inodes, p)
+		dp.SetCount(uint16(len(inodes)))
+		dataWritten = common.WriteInodeToPage(inodes, dp)
 	}
 
 	pageSize, _, err := guts_cli.ReadPageAndHWMSize(path)
 	if err != nil {
 		return false, fmt.Errorf("ReadPageAndHWMSize failed: %w", err)
 	}
-	if dataWritten%uint32(pageSize) == 0 {
-		p.SetOverflow(dataWritten/uint32(pageSize) - 1)
-	} else {
-		p.SetOverflow(dataWritten / uint32(pageSize))
-	}
 
-	datasz := pageSize * (uint64(p.Overflow()) + 1)
-	if err := guts_cli.WritePage(path, buf[0:datasz]); err != nil {
+	headerSize := int(common.PageHeaderSize)
+	var out []byte
+	if wasEncoded {
+		// Re-encode when it still shrinks the payload, otherwise keep the
+		// plain image: both forms are self-describing to readers.
+		rawPayload := dbuf[headerSize:int(dataWritten)]
+		finalPayload := rawPayload
+		if frame, ferr := pagecodec.EncodeLeaf(rawPayload); ferr == nil && len(frame) < len(rawPayload) {
+			finalPayload = frame
+		}
+		finalLen := uint64(headerSize + len(finalPayload))
+		var overflow uint32
+		if finalLen%pageSize == 0 {
+			overflow = uint32(finalLen/pageSize) - 1
+		} else {
+			overflow = uint32(finalLen / pageSize)
+		}
+		dp.SetOverflow(overflow)
+		out = make([]byte, pageSize*(uint64(overflow)+1))
+		copy(out, dbuf[:headerSize])
+		copy(out[headerSize:], finalPayload)
+	} else {
+		if dataWritten%uint32(pageSize) == 0 {
+			dp.SetOverflow(dataWritten/uint32(pageSize) - 1)
+		} else {
+			dp.SetOverflow(dataWritten / uint32(pageSize))
+		}
+
+		datasz := pageSize * (uint64(dp.Overflow()) + 1)
+		out = buf[0:datasz]
+	}
+	if err := guts_cli.WritePage(path, out); err != nil {
 		return false, fmt.Errorf("WritePage failed: %w", err)
 	}
 
-	if preOverflow != p.Overflow() || p.IsBranchPage() {
+	if preOverflow != dp.Overflow() || dp.IsBranchPage() {
 		if abandonFreelist {
 			return false, ClearFreelist(path)
 		}

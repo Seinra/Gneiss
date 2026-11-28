@@ -1,6 +1,7 @@
 package gneiss_test
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand"
 	"runtime"
@@ -11,9 +12,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Seinra/gneiss"
+	"github.com/Seinra/gneiss/cmd/gneiss/command"
 	"github.com/Seinra/gneiss/internal/btesting"
 	"github.com/Seinra/gneiss/internal/common"
 	"github.com/Seinra/gneiss/internal/guts_cli"
+	"github.com/Seinra/gneiss/internal/pagecodec"
 )
 
 func TestTx_Check_CorruptPage(t *testing.T) {
@@ -370,4 +373,213 @@ func TestTx_Check_CorruptBranchPageReferenceHighWaterMark(t *testing.T) {
 
 	// The database was intentionally corrupted, so skip the cleanup check.
 	db.MustClose()
+}
+
+// F1 decode-aware fixtures. The r3 helpers live in the internal package and
+// are not visible from this external test package, so the compressed
+// fixtures are rebuilt here. Values are highly compressible so leaf frames
+// are strictly smaller than the raw payload and pages are really encoded.
+func f1CompressedValue(index int) []byte {
+	head := []byte(fmt.Sprintf("key-%06d:", index))
+	return append(head, bytes.Repeat([]byte("x"), 100)...)
+}
+
+func f1WriteCompressed(t *testing.T, db *btesting.DB, bucketName []byte, count int) {
+	t.Helper()
+	err := db.Update(func(tx *gneiss.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists(bucketName)
+		if err != nil {
+			return err
+		}
+		bucket.CompressLZ4 = true
+		for i := 0; i < count; i++ {
+			key := []byte(fmt.Sprintf("key-%06d", i))
+			if err := bucket.Put(key, f1CompressedValue(i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+func f1CollectCheck(t *testing.T, db *btesting.DB, opts ...gneiss.CheckOption) []error {
+	t.Helper()
+	var errs []error
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		for err := range tx.Check(opts...) {
+			errs = append(errs, err)
+		}
+		return nil
+	}))
+	return errs
+}
+
+// f1FirstEncodedLeaf returns a leaf pgid whose on-disk image holds a
+// pagecodec frame, failing the test when no leaf is really encoded.
+func f1FirstEncodedLeaf(t *testing.T, db *btesting.DB, bucketName []byte) common.Pgid {
+	t.Helper()
+	var root common.Pgid
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		b := tx.Bucket(bucketName)
+		require.NotNil(t, b)
+		root = b.RootPage()
+		return nil
+	}))
+	require.NotZero(t, uint64(root), "bucket %q must spill out of inline storage", bucketName)
+	rootPage, _, err := guts_cli.ReadPage(db.Path(), uint64(root))
+	require.NoError(t, err)
+	if rootPage.IsLeafPage() {
+		t.Fatalf("bucket %q root is a single leaf, want a branch with several encoded leaves", bucketName)
+	}
+	require.True(t, rootPage.IsBranchPage())
+	for _, bpe := range rootPage.BranchPageElements() {
+		leaf, buf, err := guts_cli.ReadPage(db.Path(), uint64(bpe.Pgid()))
+		require.NoError(t, err)
+		require.True(t, leaf.IsLeafPage())
+		if pagecodec.IsEncoded(buf[int(common.PageHeaderSize):]) {
+			return bpe.Pgid()
+		}
+	}
+	t.Fatalf("no encoded leaf found under bucket %q", bucketName)
+	return 0
+}
+
+// TestTx_Check_CompressedLeafClean (S1): a bucket written with CompressLZ4
+// must check clean and read back intact.
+func TestTx_Check_CompressedLeafClean(t *testing.T) {
+	bucketName := []byte("data")
+	db := btesting.MustCreateDBWithOption(t, &gneiss.Options{PageSize: 4096})
+	f1WriteCompressed(t, db, bucketName, 500)
+
+	// Sanity: at least one leaf really is an on-disk frame.
+	f1FirstEncodedLeaf(t, db, bucketName)
+
+	errs := f1CollectCheck(t, db)
+	require.Equal(t, 0, len(errs), "check on compressed bucket must be clean, got: %v", errs)
+
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		b := tx.Bucket(bucketName)
+		require.NotNil(t, b)
+		count := 0
+		require.NoError(t, b.ForEach(func(k, v []byte) error {
+			require.Equal(t, fmt.Sprintf("key-%06d", count), string(k))
+			require.Equal(t, f1CompressedValue(count), v)
+			count++
+			return nil
+		}))
+		require.Equal(t, 500, count)
+		return nil
+	}))
+	// No explicit Close: PostTestCleanup runs MustCheck again, which must
+	// also stay green on the compressed image.
+}
+
+// TestTx_Check_CompressedLeafCorruptFrame (S1 fail-closed): flipping one byte
+// inside an encoded leaf frame must surface a corruption error, never silent
+// garbage or a panic.
+func TestTx_Check_CompressedLeafCorruptFrame(t *testing.T) {
+	bucketName := []byte("data")
+	db := btesting.MustCreateDBWithOption(t, &gneiss.Options{PageSize: 4096})
+	f1WriteCompressed(t, db, bucketName, 500)
+
+	victim := f1FirstEncodedLeaf(t, db, bucketName)
+	leaf, buf, err := guts_cli.ReadPage(db.Path(), uint64(victim))
+	require.NoError(t, err)
+	require.True(t, leaf.IsLeafPage())
+	flip := int(common.PageHeaderSize) + 30
+	require.Less(t, flip, len(buf))
+	buf[flip] ^= 0xff
+	require.NoError(t, guts_cli.WritePage(db.Path(), buf))
+
+	errs := f1CollectCheck(t, db)
+	require.NotEmpty(t, errs, "corrupt frame must be reported")
+	joined := fmt.Sprintf("%v", errs)
+	require.Contains(t, joined, "corrupt", "fail-closed error must mention corruption, got: %v", errs)
+	require.NotContains(t, joined, "panic", "corrupt frame must fail closed with an error, not a panic: %v", errs)
+
+	// The database was intentionally corrupted, so skip the cleanup check.
+	db.MustClose()
+}
+
+// TestCheckCommand_CompressedDB (S1+S2): the check/page/inspect CLI must stay
+// green and show real values on a database with compressed leaves.
+func TestCheckCommand_CompressedDB(t *testing.T) {
+	bucketName := []byte("data")
+	db := btesting.MustCreateDBWithOption(t, &gneiss.Options{PageSize: 4096})
+	f1WriteCompressed(t, db, bucketName, 500)
+	f1FirstEncodedLeaf(t, db, bucketName)
+	path := db.Path()
+	require.NoError(t, db.Close())
+
+	t.Run("check", func(t *testing.T) {
+		rootCmd := command.NewRootCommand()
+		outBuf := &bytes.Buffer{}
+		rootCmd.SetOut(outBuf)
+		rootCmd.SetArgs([]string{"check", path})
+		require.NoError(t, rootCmd.Execute())
+		require.Contains(t, outBuf.String(), "OK\n")
+	})
+
+	t.Run("page", func(t *testing.T) {
+		rootCmd := command.NewRootCommand()
+		outBuf := &bytes.Buffer{}
+		rootCmd.SetOut(outBuf)
+		rootCmd.SetArgs([]string{"page", path, "--all"})
+		require.NoError(t, rootCmd.Execute())
+		require.Contains(t, outBuf.String(), `"key-000007"`, "page output must show decoded keys")
+	})
+
+	t.Run("inspect", func(t *testing.T) {
+		rootCmd := command.NewRootCommand()
+		outBuf := &bytes.Buffer{}
+		rootCmd.SetOut(outBuf)
+		rootCmd.SetArgs([]string{"inspect", path})
+		require.NoError(t, rootCmd.Execute())
+	})
+}
+
+// TestVacuumAndWALReset_CompressedDB (S3): vacuum + WAL-reset on a compressed
+// image must stay Check-clean with data intact across reopen.
+func TestVacuumAndWALReset_CompressedDB(t *testing.T) {
+	bucketName := []byte("data")
+	db := btesting.MustCreateDBWithOption(t, &gneiss.Options{PageSize: 4096})
+	f1WriteCompressed(t, db, bucketName, 500)
+	f1FirstEncodedLeaf(t, db, bucketName)
+
+	// Fragment: delete half so vacuum has free space to collapse.
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		b := tx.Bucket(bucketName)
+		require.NotNil(t, b)
+		for i := 0; i < 250; i++ {
+			require.NoError(t, b.Delete([]byte(fmt.Sprintf("key-%06d", i))))
+		}
+		return nil
+	}))
+
+	require.NoError(t, db.VacuumInPlace(false))
+
+	errs := f1CollectCheck(t, db)
+	require.Equal(t, 0, len(errs), "post-vacuum check on compressed image must be clean, got: %v", errs)
+
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		b := tx.Bucket(bucketName)
+		require.NotNil(t, b)
+		count := 0
+		require.NoError(t, b.ForEach(func(k, v []byte) error {
+			idx := count + 250
+			require.Equal(t, fmt.Sprintf("key-%06d", idx), string(k))
+			require.Equal(t, f1CompressedValue(idx), v)
+			count++
+			return nil
+		}))
+		require.Equal(t, 250, count)
+		return nil
+	}))
+
+	// WAL-reset + reopen: a stale sidecar would surface here.
+	require.NoError(t, db.Close())
+	db.MustReopen()
+	errs = f1CollectCheck(t, db)
+	require.Equal(t, 0, len(errs), "post-reopen check must be clean, got: %v", errs)
 }

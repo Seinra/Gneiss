@@ -9,6 +9,7 @@ import (
 
 	"github.com/Seinra/gneiss/internal/common"
 	"github.com/Seinra/gneiss/internal/guts_cli"
+	"github.com/Seinra/gneiss/internal/pagecodec"
 )
 
 type getPageOptions struct {
@@ -144,8 +145,15 @@ func pagePrintMeta(w io.Writer, buf []byte) error {
 }
 
 // pagePrintLeaf prints the data for a leaf page.
+// Encoded leaves decode to a heap image first so keys and values print
+// instead of frame bytes; corrupt frames fail closed with an error.
 func pagePrintLeaf(w io.Writer, buf []byte, formatValue string) error {
 	p := common.LoadPage(buf)
+	decoded, _, err := pagecodec.DecodeIfLeafPage(p, buf)
+	if err != nil {
+		return err
+	}
+	p = decoded
 
 	// print number of items.
 	fmt.Fprintf(w, "Item Count: %d\n", p.Count())

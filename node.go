@@ -280,39 +280,43 @@ func (n *node) writeSize() int {
 	return uncompressed
 }
 
+// DecodeIfLeafPage returns a decoded heap image when page holds a leaf
+// frame, or page unchanged otherwise. It is the fail-closed twin of
+// decodeLeafPage for read-only verifiers (Tx.Check): corrupt frames return
+// an error wrapping pagecodec.ErrCorrupt instead of panicking, so the
+// caller reports corruption as data. Inline bucket pages (the bucket's own
+// fake page, never compressed) are returned as-is.
+func DecodeIfLeafPage(bucket *Bucket, page *common.Page) (*common.Page, error) {
+	if bucket == nil || bucket.tx == nil || bucket.tx.db == nil || !page.IsLeafPage() {
+		return page, nil
+	}
+	if bucket.page != nil && page == bucket.page {
+		return page, nil
+	}
+	headerSize := int(common.PageHeaderSize)
+	available := (uint64(page.Overflow()) + 1) * uint64(bucket.tx.db.pageSize)
+	if available < uint64(headerSize) {
+		return page, nil
+	}
+	buf := common.UnsafeByteSlice(unsafe.Pointer(page), 0, 0, int(available))
+	decoded, _, err := pagecodec.DecodeIfLeafPage(page, buf)
+	if err != nil {
+		return nil, err
+	}
+	return decoded, nil
+}
+
 // decodeLeafPage returns page unchanged, or a decompressed heap image when
 // page holds a pagecodec frame. Inline bucket pages (the bucket's own fake
 // page, never compressed) are returned as-is. Corrupt frames panic: like the
 // rest of the read path (FastCheck, misplaced headers) corruption is
 // unrecoverable here, and pagecodec fails closed on any mismatch.
 func decodeLeafPage(bucket *Bucket, page *common.Page) *common.Page {
-	if bucket == nil || bucket.tx == nil || bucket.tx.db == nil || !page.IsLeafPage() {
-		return page
-	}
-	if bucket.page != nil && page == bucket.page {
-		return page
-	}
-	headerSize := int(common.PageHeaderSize)
-	available := (uint64(page.Overflow()) + 1) * uint64(bucket.tx.db.pageSize)
-	if available < uint64(headerSize) {
-		return page
-	}
-	region := common.UnsafeByteSlice(unsafe.Pointer(page), 0, headerSize, int(available))
-	if !pagecodec.IsEncoded(region) {
-		return page
-	}
-	payload, err := pagecodec.DecodeLeaf(region)
+	decoded, err := DecodeIfLeafPage(bucket, page)
 	if err != nil {
 		panic(fmt.Sprintf("gneiss: page %d leaf frame corrupt: %v", page.Id(), err))
 	}
-	// Size the image by the original payload, not by the compressed
-	// allocation: compression may have saved whole pages, so available can be
-	// smaller than the logical page. Sizing by available would silently
-	// truncate the tail (copy clamps) and corrupt reads.
-	image := make([]byte, headerSize+len(payload))
-	copy(image, common.UnsafeByteSlice(unsafe.Pointer(page), 0, 0, headerSize))
-	copy(image[headerSize:], payload)
-	return (*common.Page)(unsafe.Pointer(&image[0]))
+	return decoded
 }
 
 // split breaks up a node into multiple smaller nodes, if appropriate.
