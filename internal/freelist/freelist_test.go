@@ -612,6 +612,252 @@ func Test_freelist_ReadIDs_and_getFreePageIDs(t *testing.T) {
 
 }
 
+// TestReleaseBatch_CapPerCall pins the T3 batching cap: one ReleasePendingPages
+// call sweeps at most MaxReleaseBatch pending txids, oldest first. The rest
+// must stay pending (safe, just not yet reusable).
+func TestReleaseBatch_CapPerCall(t *testing.T) {
+	backends := map[string]func() *txFreelist{
+		"array":   NewArrayFreelist,
+		"hashmap": NewHashMapFreelist,
+	}
+	for name, newFn := range backends {
+		t.Run(name, func(t *testing.T) {
+			f := newFn()
+			f.SetMaxReleaseBatch(2)
+			const n = 6
+			for i := 0; i < n; i++ {
+				f.Free(common.Txid(10+i), common.NewPage(common.Pgid(100+i), 0, 0, 0))
+			}
+			require.Equal(t, n, len(f.pendingByTx()))
+
+			f.ReleasePendingPages()
+
+			// Exactly the 2 oldest txids drained: bounded work, oldest first.
+			require.Equal(t, common.Pgids{100, 101}, f.freePageIds())
+			require.Equal(t, n-2, f.PendingCount())
+			var drained int
+			for tid := range f.pendingByTx() {
+				require.GreaterOrEqual(t, tid, common.Txid(12))
+				drained++
+			}
+			require.Equal(t, n-2, drained)
+		})
+	}
+}
+
+// TestReleaseBatch_EventualFullRelease pins eventual completeness: repeated
+// batched calls drain everything the legacy full sweep would release.
+func TestReleaseBatch_EventualFullRelease(t *testing.T) {
+	backends := map[string]func() *txFreelist{
+		"array":   NewArrayFreelist,
+		"hashmap": NewHashMapFreelist,
+	}
+	for name, newFn := range backends {
+		t.Run(name, func(t *testing.T) {
+			f := newFn()
+			f.SetMaxReleaseBatch(2)
+			const n = 6
+			for i := 0; i < n; i++ {
+				f.Free(common.Txid(10+i), common.NewPage(common.Pgid(100+i), 0, 0, 0))
+			}
+
+			calls := 0
+			for f.PendingCount() > 0 && calls < 10 {
+				f.ReleasePendingPages()
+				calls++
+			}
+
+			require.Equal(t, 0, f.PendingCount())
+			require.Equal(t, common.Pgids{100, 101, 102, 103, 104, 105}, f.freePageIds())
+			// Batching engaged: more than one call needed (legacy drains all in 1).
+			require.Equal(t, 3, calls)
+		})
+	}
+}
+
+// TestReleaseBatch_NothingVisibleToReadersReleased pins the T3 safety
+// invariant under batching: no page visible to an open reader is ever
+// released, while older pages still drain around the pinned window.
+func TestReleaseBatch_NothingVisibleToReadersReleased(t *testing.T) {
+	backends := map[string]func() *txFreelist{
+		"array":   NewArrayFreelist,
+		"hashmap": NewHashMapFreelist,
+	}
+	for name, newFn := range backends {
+		t.Run(name, func(t *testing.T) {
+			t.Run("pinned tail stays while reader open", func(t *testing.T) {
+				f := newFn()
+				f.SetMaxReleaseBatch(2)
+				for i := 0; i < 5; i++ {
+					f.Free(common.Txid(10+i), common.NewPage(common.Pgid(100+i), 0, 0, 0))
+				}
+				f.AddReadonlyTXID(common.Txid(12))
+
+				for i := 0; i < 6; i++ {
+					f.ReleasePendingPages()
+				}
+
+				// Only txids strictly older than the reader drained.
+				require.Equal(t, common.Pgids{100, 101}, f.freePageIds())
+				require.Equal(t, common.Pgids{102, 103, 104}, allPendingPages(f.pendingByTx()))
+
+				// Closing the reader lets the rest drain eventually.
+				f.RemoveReadonlyTXID(common.Txid(12))
+				calls := 0
+				for f.PendingCount() > 0 && calls < 10 {
+					f.ReleasePendingPages()
+					calls++
+				}
+				require.Equal(t, common.Pgids{100, 101, 102, 103, 104}, f.freePageIds())
+				require.Equal(t, 0, f.PendingCount())
+			})
+
+			t.Run("range pinned page waits for reader close", func(t *testing.T) {
+				f := newFn()
+				f.SetMaxReleaseBatch(1)
+				f.init(common.Pgids{50, 51, 52})
+				allocated := f.Allocate(common.Txid(35), 1)
+				require.NotEqual(t, common.Pgid(0), allocated)
+				f.Free(common.Txid(40), common.NewPage(allocated, 0, 0, 0))
+				// Second pending txid so the K=1 batching path (not the
+				// fits-in-one-batch fast path) is exercised.
+				f.Free(common.Txid(41), common.NewPage(common.Pgid(60), 0, 0, 0))
+				f.AddReadonlyTXID(common.Txid(30))
+				f.AddReadonlyTXID(common.Txid(38))
+
+				for i := 0; i < 4; i++ {
+					f.ReleasePendingPages()
+				}
+
+				// The page allocated at 35 is still visible to reader 38:
+				// nothing it pins may be released.
+				require.True(t, f.Freed(allocated))
+				require.Contains(t, allPendingPages(f.pendingByTx()), allocated)
+				require.NotContains(t, f.freePageIds(), allocated)
+
+				// Closing the younger reader makes the page reclaimable
+				// and it drains eventually without touching anything else.
+				// The pre-tracking-epoch decoy (alloctx 0, page 60) stays
+				// pending while reader 30 is still open: it is conservatively
+				// visible to every open reader.
+				f.RemoveReadonlyTXID(common.Txid(38))
+				calls := 0
+				for f.PendingCount() > 1 && calls < 10 {
+					f.ReleasePendingPages()
+					calls++
+				}
+				require.Contains(t, f.freePageIds(), allocated)
+				require.Equal(t, common.Pgids{60}, allPendingPages(f.pendingByTx()))
+
+				// Closing the last reader releases even the decoy.
+				f.RemoveReadonlyTXID(common.Txid(30))
+				for f.PendingCount() > 0 && calls < 20 {
+					f.ReleasePendingPages()
+					calls++
+				}
+				require.Equal(t, 0, f.PendingCount())
+			})
+		})
+	}
+}
+
+// TestReleaseBatch_CursorSurvivesReload pins the T3 cursor contract: the
+// in-memory releaseCursor advances across batched calls, survives Reload
+// (which only rebuilds the free set), and is never serialized by the codec.
+func TestReleaseBatch_CursorSurvivesReload(t *testing.T) {
+	backends := map[string]func() *txFreelist{
+		"array":   NewArrayFreelist,
+		"hashmap": NewHashMapFreelist,
+	}
+	for name, newFn := range backends {
+		t.Run(name, func(t *testing.T) {
+			f := newFn()
+			f.SetMaxReleaseBatch(1)
+			f.init(common.Pgids{50, 51, 52})
+			allocated := f.Allocate(common.Txid(35), 1)
+			require.NotEqual(t, common.Pgid(0), allocated)
+			f.Free(common.Txid(40), common.NewPage(allocated, 0, 0, 0))
+			f.Free(common.Txid(41), common.NewPage(common.Pgid(60), 0, 0, 0))
+			f.AddReadonlyTXID(common.Txid(30))
+			f.AddReadonlyTXID(common.Txid(38))
+
+			f.ReleasePendingPages()
+			require.Equal(t, common.Txid(41), f.releaseCursor)
+
+			// Reload rebuilds free pages from disk state but must preserve
+			// both the pending set and the cursor (both runtime-only).
+			buf := make([]byte, f.EstimatedWritePageSize())
+			p := common.LoadPage(buf)
+			f.Write(p)
+			f.Reload(p)
+			require.Equal(t, common.Txid(41), f.releaseCursor)
+			require.Equal(t, 2, f.PendingCount())
+
+			// A fresh freelist deserialized from the same page starts a new
+			// pass: the cursor is runtime-only, never part of the format.
+			clone := newFn()
+			clone.Read(p)
+			require.Equal(t, common.Txid(0), clone.releaseCursor)
+
+			// Batching continues correctly after the reload: closing the
+			// younger reader reclaims the range-pinned page, while the
+			// pre-tracking-epoch decoy (alloctx 0, page 60) still waits for
+			// the last reader to close.
+			f.RemoveReadonlyTXID(common.Txid(38))
+			calls := 0
+			for f.PendingCount() > 1 && calls < 10 {
+				f.ReleasePendingPages()
+				calls++
+			}
+			require.Contains(t, f.freePageIds(), allocated)
+			require.Equal(t, common.Pgids{60}, allPendingPages(f.pendingByTx()))
+
+			f.RemoveReadonlyTXID(common.Txid(30))
+			for f.PendingCount() > 0 && calls < 20 {
+				f.ReleasePendingPages()
+				calls++
+			}
+			require.Equal(t, 0, f.PendingCount())
+			require.Contains(t, f.freePageIds(), allocated)
+		})
+	}
+}
+
+// TestReleaseBatch_KnobDefaultsAndOptOut pins the MaxReleaseBatch wiring:
+// default 64 on both constructors, and a non-positive value restores the
+// legacy drain-everything-eligible behavior in a single call.
+func TestReleaseBatch_KnobDefaultsAndOptOut(t *testing.T) {
+	for name, newFn := range map[string]func() *txFreelist{
+		"array":   NewArrayFreelist,
+		"hashmap": NewHashMapFreelist,
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, 64, DefaultMaxReleaseBatch)
+			require.Equal(t, DefaultMaxReleaseBatch, newFn().maxReleaseBatch)
+
+			f := newFn()
+			f.SetMaxReleaseBatch(0)
+			const n = 100
+			for i := 0; i < n; i++ {
+				f.Free(common.Txid(10+i), common.NewPage(common.Pgid(1000+i), 0, 0, 0))
+			}
+			f.ReleasePendingPages()
+			require.Equal(t, 0, f.PendingCount())
+			require.Equal(t, n, f.FreeCount())
+
+			// Explicit negative opt-out takes the same legacy path.
+			g := newFn()
+			g.SetMaxReleaseBatch(-1)
+			for i := 0; i < n; i++ {
+				g.Free(common.Txid(10+i), common.NewPage(common.Pgid(2000+i), 0, 0, 0))
+			}
+			g.ReleasePendingPages()
+			require.Equal(t, 0, g.PendingCount())
+			require.Equal(t, n, g.FreeCount())
+		})
+	}
+}
+
 // newTestFreelist get the freelist type from env and initial the freelist
 func newTestFreelist() *txFreelist {
 	if env := os.Getenv(TestFreelistType); env == "hashmap" {
