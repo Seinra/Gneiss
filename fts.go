@@ -1,0 +1,526 @@
+package gneiss
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math"
+	"sort"
+
+	berrors "github.com/Seinra/gneiss/errors"
+)
+
+// FTS E1 (S1+S2): índice invertido en buckets propios + API explícita.
+//
+// Layout (sin tocar el formato existente, todo en buckets nuevos por índice
+// `<name>`):
+//
+//	_fts_<name>_terms/<term> → postings (pares rowid→tf, uvarint-packed,
+//	  ordenados por rowid ascendente)
+//	_fts_<name>_docs/<rowid>  → doclen (nº de tokens del doc, uvarint;
+//	  clave = rowid en big-endian de 8 bytes)
+//	_fts_<name>_cfg           → "docs" (nº de docs, uvarint),
+//	                             "tokens" (nº total de tokens, uvarint)
+//
+// Tokenizer MVP estilo sqlrite: alfanumérico ASCII + lowercase, sin
+// stemming ni stopwords. LIMITACIÓN DOCUMENTADA: los bytes no-ASCII
+// (CJK, acentos) actúan como separadores, así que ese texto no produce
+// tokens y nunca matchea. Follow-up: tokenizer unicode.
+//
+// Ranking BM25 con k1=1.5 b=0.75 (valores sqlrite); la query es OR
+// (cualquier término suma) y el orden es score-desc/rowid-asc. Sin
+// posiciones, phrase ni highlight en el MVP (follow-up explícito).
+//
+// API explícita sin auto-trigger: el motor no toca el write path. La
+// aplicación escribe su dato con Bucket.Put y el índice con FTSIndex en
+// la MISMA tx (atómico, ver TestFTSAtomicWithAppPut). Los wrappers db.*
+// abren su propia transacción y, como los helpers CAS (cas.go), NO deben
+// llamarse dentro de otra tx/Update/View (bloquearían al escritor).
+
+// FTSResult es un documento matcheado por FTSSearch con su score BM25.
+type FTSResult struct {
+	RowID uint64
+	Score float64
+}
+
+// Constantes BM25 del MVP (valores sqlrite).
+const (
+	ftsBM25K1 = 1.5
+	ftsBM25B  = 0.75
+)
+
+// Claves de configuración dentro del bucket _fts_<name>_cfg.
+var (
+	ftsCfgDocsKey   = []byte("docs")
+	ftsCfgTokensKey = []byte("tokens")
+)
+
+// CreateFTSIndex valida el nombre y reserva los buckets del índice.
+// Es idempotente: si el índice ya existe no hace nada.
+// Requiere tx de escritura.
+func (tx *Tx) CreateFTSIndex(name []byte) error {
+	if tx.db == nil {
+		return berrors.ErrTxClosed
+	}
+	if !tx.writable {
+		return berrors.ErrTxNotWritable
+	}
+	if _, _, _, err := ftsCreateBuckets(tx, name); err != nil {
+		return err
+	}
+	return nil
+}
+
+// FTSIndex indexa text bajo rowid en el índice name. Si rowid ya estaba
+// indexado, sus postings viejos se podan primero (reindex = reemplazo).
+// El índice debe existir (CreateFTSIndex); si no, ErrBucketNotFound.
+// Requiere tx de escritura; atómico con el Put del app en la misma tx.
+func (tx *Tx) FTSIndex(name []byte, rowid uint64, text string) error {
+	if tx.db == nil {
+		return berrors.ErrTxClosed
+	}
+	if !tx.writable {
+		return berrors.ErrTxNotWritable
+	}
+	terms, docs, cfg, err := ftsOpenBuckets(tx, name)
+	if err != nil {
+		return err
+	}
+
+	toks := ftsTokenize(text)
+	tf := make(map[string]uint64, len(toks))
+	for _, tok := range toks {
+		tf[tok]++
+	}
+
+	rowKey := ftsRowIDKey(rowid)
+	docCount := ftsCfgGet(cfg, ftsCfgDocsKey)
+	totalTokens := ftsCfgGet(cfg, ftsCfgTokensKey)
+
+	// Podar postings viejos del reindex sin tocar el docCount.
+	if old := docs.Get(rowKey); old != nil {
+		oldLen, err := ftsDecodeUvarintValue(old)
+		if err != nil {
+			return err
+		}
+		if err := ftsPruneRowID(terms, rowid); err != nil {
+			return err
+		}
+		totalTokens -= oldLen
+	} else {
+		docCount++
+	}
+	totalTokens += uint64(len(toks))
+
+	for term, count := range tf {
+		postings, err := ftsDecodePostings(terms.Get([]byte(term)))
+		if err != nil {
+			return err
+		}
+		postings = ftsUpsertPosting(postings, rowid, count)
+		if err := terms.Put([]byte(term), ftsEncodePostings(postings)); err != nil {
+			return err
+		}
+	}
+
+	if err := docs.Put(rowKey, ftsEncodeUvarintValue(uint64(len(toks)))); err != nil {
+		return err
+	}
+	if err := ftsCfgSet(cfg, ftsCfgDocsKey, docCount); err != nil {
+		return err
+	}
+	return ftsCfgSet(cfg, ftsCfgTokensKey, totalTokens)
+}
+
+// FTSDelete elimina rowid del índice name y poda sus postings (las claves
+// de término sin postings se borran). Eliminar un rowid ausente es
+// idempotente (nil). Índice inexistente → ErrBucketNotFound.
+// Requiere tx de escritura.
+func (tx *Tx) FTSDelete(name []byte, rowid uint64) error {
+	if tx.db == nil {
+		return berrors.ErrTxClosed
+	}
+	if !tx.writable {
+		return berrors.ErrTxNotWritable
+	}
+	terms, docs, cfg, err := ftsOpenBuckets(tx, name)
+	if err != nil {
+		return err
+	}
+
+	rowKey := ftsRowIDKey(rowid)
+	old := docs.Get(rowKey)
+	if old == nil {
+		return nil
+	}
+	oldLen, err := ftsDecodeUvarintValue(old)
+	if err != nil {
+		return err
+	}
+	if err := ftsPruneRowID(terms, rowid); err != nil {
+		return err
+	}
+	if err := docs.Delete(rowKey); err != nil {
+		return err
+	}
+	docCount := ftsCfgGet(cfg, ftsCfgDocsKey)
+	if docCount > 0 {
+		docCount--
+	}
+	totalTokens := ftsCfgGet(cfg, ftsCfgTokensKey)
+	totalTokens -= oldLen
+	if err := ftsCfgSet(cfg, ftsCfgDocsKey, docCount); err != nil {
+		return err
+	}
+	return ftsCfgSet(cfg, ftsCfgTokensKey, totalTokens)
+}
+
+// FTSSearch devuelve los docs que contienen cualquier término de la query
+// (OR), ordenados por score BM25 descendente y rowid ascendente.
+// Funciona en tx de lectura o escritura. Índice inexistente →
+// ErrBucketNotFound; query sin tokens → resultado vacío.
+func (tx *Tx) FTSSearch(name []byte, query string) ([]FTSResult, error) {
+	if tx.db == nil {
+		return nil, berrors.ErrTxClosed
+	}
+	terms, docs, cfg, err := ftsOpenBuckets(tx, name)
+	if err != nil {
+		return nil, err
+	}
+
+	qtoks := ftsTokenize(query)
+	if len(qtoks) == 0 {
+		return nil, nil
+	}
+	uniq := make(map[string]struct{}, len(qtoks))
+	for _, tok := range qtoks {
+		uniq[tok] = struct{}{}
+	}
+
+	docCount := ftsCfgGet(cfg, ftsCfgDocsKey)
+	totalTokens := ftsCfgGet(cfg, ftsCfgTokensKey)
+	if docCount == 0 {
+		return nil, nil
+	}
+	n := float64(docCount)
+	avgdl := float64(totalTokens) / n
+
+	var matched []ftsTermMatch
+	candidates := make(map[uint64]map[string]uint64)
+	for tok := range uniq {
+		raw := terms.Get([]byte(tok))
+		if raw == nil {
+			continue
+		}
+		postings, err := ftsDecodePostings(raw)
+		if err != nil {
+			return nil, err
+		}
+		if len(postings) == 0 {
+			continue
+		}
+		matched = append(matched, ftsTermMatch{term: tok, df: float64(len(postings))})
+		for _, p := range postings {
+			m := candidates[p.rowid]
+			if m == nil {
+				m = make(map[string]uint64)
+				candidates[p.rowid] = m
+			}
+			m[tok] = p.tf
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+
+	results := make([]FTSResult, 0, len(candidates))
+	for rowid, tfs := range candidates {
+		rawLen := docs.Get(ftsRowIDKey(rowid))
+		if rawLen == nil {
+			continue
+		}
+		docLen, err := ftsDecodeUvarintValue(rawLen)
+		if err != nil {
+			return nil, err
+		}
+		var score float64
+		for _, m := range matched {
+			tf, ok := tfs[m.term]
+			if !ok {
+				continue
+			}
+			idf := math.Log(1 + (n-m.df+0.5)/(m.df+0.5))
+			tfF := float64(tf)
+			denom := tfF + ftsBM25K1*(1-ftsBM25B+ftsBM25B*float64(docLen)/avgdl)
+			score += idf * tfF * (ftsBM25K1 + 1) / denom
+		}
+		results = append(results, FTSResult{RowID: rowid, Score: score})
+	}
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].Score != results[j].Score {
+			return results[i].Score > results[j].Score
+		}
+		return results[i].RowID < results[j].RowID
+	})
+	return results, nil
+}
+
+// CreateFTSIndex abre su propia tx de escritura.
+// NO llamar dentro de otra tx/Update/View (como los helpers CAS).
+func (db *DB) CreateFTSIndex(name []byte) error {
+	return db.Update(func(tx *Tx) error {
+		return tx.CreateFTSIndex(name)
+	})
+}
+
+// FTSIndex abre su propia tx de escritura.
+// NO llamar dentro de otra tx/Update/View (como los helpers CAS).
+func (db *DB) FTSIndex(name []byte, rowid uint64, text string) error {
+	return db.Update(func(tx *Tx) error {
+		return tx.FTSIndex(name, rowid, text)
+	})
+}
+
+// FTSDelete abre su propia tx de escritura.
+// NO llamar dentro de otra tx/Update/View (como los helpers CAS).
+func (db *DB) FTSDelete(name []byte, rowid uint64) error {
+	return db.Update(func(tx *Tx) error {
+		return tx.FTSDelete(name, rowid)
+	})
+}
+
+// FTSSearch abre su propia tx de lectura.
+// NO llamar dentro de otra tx/Update/View (como los helpers CAS).
+func (db *DB) FTSSearch(name []byte, query string) ([]FTSResult, error) {
+	var out []FTSResult
+	err := db.View(func(tx *Tx) error {
+		var err error
+		out, err = tx.FTSSearch(name, query)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ftsPosting es una entrada rowid→tf del postings de un término.
+type ftsPosting struct {
+	rowid uint64
+	tf    uint64
+}
+
+// ftsTokenize parte text en tokens alfanuméricos ASCII en minúsculas.
+// Todo byte fuera de [a-z0-9] (incluido cualquier byte no-ASCII: CJK,
+// acentos) es separador.
+func ftsTokenize(text string) []string {
+	var out []string
+	var cur []byte
+	flush := func() {
+		if len(cur) > 0 {
+			out = append(out, string(cur))
+			cur = cur[:0]
+		}
+	}
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		switch {
+		case c >= 'a' && c <= 'z' || c >= '0' && c <= '9':
+			cur = append(cur, c)
+		case c >= 'A' && c <= 'Z':
+			cur = append(cur, c+('a'-'A'))
+		default:
+			flush()
+		}
+	}
+	flush()
+	return out
+}
+
+// ftsRowIDKey codifica el rowid como 8 bytes big-endian para que las
+// claves del bucket _docs ordenen lexicográficamente por rowid.
+func ftsRowIDKey(rowid uint64) []byte {
+	var k [8]byte
+	binary.BigEndian.PutUint64(k[:], rowid)
+	return k[:]
+}
+
+// ftsBucketNames deriva los tres buckets del índice y valida el nombre.
+func ftsBucketNames(name []byte) (terms, docs, cfg []byte, err error) {
+	if len(name) == 0 {
+		return nil, nil, nil, berrors.ErrBucketNameRequired
+	}
+	terms = append(append([]byte("_fts_"), name...), []byte("_terms")...)
+	docs = append(append([]byte("_fts_"), name...), []byte("_docs")...)
+	cfg = append(append([]byte("_fts_"), name...), []byte("_cfg")...)
+	if len(terms) > MaxKeySize || len(docs) > MaxKeySize || len(cfg) > MaxKeySize {
+		return nil, nil, nil, berrors.ErrKeyTooLarge
+	}
+	return terms, docs, cfg, nil
+}
+
+// ftsCreateBuckets reserva los tres buckets del índice (idempotente).
+func ftsCreateBuckets(tx *Tx, name []byte) (*Bucket, *Bucket, *Bucket, error) {
+	tn, dn, cn, err := ftsBucketNames(name)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	terms, err := tx.CreateBucketIfNotExists(tn)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	docs, err := tx.CreateBucketIfNotExists(dn)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	cfg, err := tx.CreateBucketIfNotExists(cn)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return terms, docs, cfg, nil
+}
+
+// ftsOpenBuckets abre los tres buckets del índice o ErrBucketNotFound si
+// el índice no existe (fail-closed: usar CreateFTSIndex primero).
+func ftsOpenBuckets(tx *Tx, name []byte) (*Bucket, *Bucket, *Bucket, error) {
+	tn, dn, cn, err := ftsBucketNames(name)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	terms := tx.Bucket(tn)
+	docs := tx.Bucket(dn)
+	cfg := tx.Bucket(cn)
+	if terms == nil || docs == nil || cfg == nil {
+		return nil, nil, nil, berrors.ErrBucketNotFound
+	}
+	return terms, docs, cfg, nil
+}
+
+// ftsPruneRowID elimina rowid de todos los postings; las claves de
+// término que quedan vacías se borran. Recolecta las claves antes de
+// modificar (ForEach prohíbe mutar el bucket iterado).
+func ftsPruneRowID(terms *Bucket, rowid uint64) error {
+	var keys [][]byte
+	if err := terms.ForEach(func(k, v []byte) error {
+		keys = append(keys, cloneBytes(k))
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, k := range keys {
+		postings, err := ftsDecodePostings(terms.Get(k))
+		if err != nil {
+			return err
+		}
+		kept := postings[:0]
+		found := false
+		for _, p := range postings {
+			if p.rowid == rowid {
+				found = true
+				continue
+			}
+			kept = append(kept, p)
+		}
+		if !found {
+			continue
+		}
+		if len(kept) == 0 {
+			if err := terms.Delete(k); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := terms.Put(k, ftsEncodePostings(kept)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ftsUpsertPosting inserta o reemplaza el tf de rowid manteniendo el
+// orden ascendente por rowid.
+func ftsUpsertPosting(postings []ftsPosting, rowid, tf uint64) []ftsPosting {
+	for i, p := range postings {
+		if p.rowid == rowid {
+			postings[i].tf = tf
+			return postings
+		}
+		if p.rowid > rowid {
+			postings = append(postings, ftsPosting{})
+			copy(postings[i+1:], postings[i:])
+			postings[i] = ftsPosting{rowid: rowid, tf: tf}
+			return postings
+		}
+	}
+	return append(postings, ftsPosting{rowid: rowid, tf: tf})
+}
+
+// ftsEncodePostings serializa postings como pares uvarint(rowid),
+// uvarint(tf) en orden de rowid ascendente.
+func ftsEncodePostings(postings []ftsPosting) []byte {
+	var buf []byte
+	var tmp [binary.MaxVarintLen64]byte
+	for _, p := range postings {
+		n := binary.PutUvarint(tmp[:], p.rowid)
+		buf = append(buf, tmp[:n]...)
+		n = binary.PutUvarint(tmp[:], p.tf)
+		buf = append(buf, tmp[:n]...)
+	}
+	return buf
+}
+
+// ftsDecodePostings deserializa postings; nil/empty → lista vacía.
+// Bytes malformados → error (fail-closed).
+func ftsDecodePostings(v []byte) ([]ftsPosting, error) {
+	var postings []ftsPosting
+	for len(v) > 0 {
+		rowid, n := binary.Uvarint(v)
+		if n <= 0 {
+			return nil, fmt.Errorf("fts: malformed postings (rowid)")
+		}
+		v = v[n:]
+		tf, n := binary.Uvarint(v)
+		if n <= 0 {
+			return nil, fmt.Errorf("fts: malformed postings (tf)")
+		}
+		v = v[n:]
+		postings = append(postings, ftsPosting{rowid: rowid, tf: tf})
+	}
+	return postings, nil
+}
+
+// ftsEncodeUvarintValue codifica un contador (doclen, cfg) como uvarint.
+func ftsEncodeUvarintValue(v uint64) []byte {
+	var tmp [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(tmp[:], v)
+	return append([]byte(nil), tmp[:n]...)
+}
+
+// ftsDecodeUvarintValue decodifica un contador; clave ausente → 0.
+func ftsDecodeUvarintValue(v []byte) (uint64, error) {
+	if v == nil {
+		return 0, nil
+	}
+	n, m := binary.Uvarint(v)
+	if m <= 0 {
+		return 0, fmt.Errorf("fts: malformed counter")
+	}
+	return n, nil
+}
+
+// ftsCfgGet lee un contador del bucket cfg (ausente → 0).
+func ftsCfgGet(cfg *Bucket, key []byte) uint64 {
+	v, _ := ftsDecodeUvarintValue(cfg.Get(key))
+	return v
+}
+
+// ftsCfgSet escribe un contador del bucket cfg.
+func ftsCfgSet(cfg *Bucket, key []byte, v uint64) error {
+	return cfg.Put(key, ftsEncodeUvarintValue(v))
+}
+
+// ftsTermMatch asocia un término matcheado de la query con su document
+// frequency, para el cómputo BM25 por documento candidato.
+type ftsTermMatch struct {
+	term string
+	df   float64
+}
