@@ -47,7 +47,7 @@ func (o *compactOptions) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVarP(&o.dstPath, "output", "o", "", "")
 	fs.Int64Var(&o.txMaxSize, "tx-max-size", 65536, "")
 	fs.BoolVar(&o.dstNoSync, "no-sync", false, "")
-	fs.Uint64Var(&o.progressInterval, "progress-interval", 100000, "report progress every N keys copied (0 disables progress reports)")
+	fs.Uint64Var(&o.progressInterval, "progress-interval", 100000, "report progress every N entries copied (0 disables progress reports)")
 	_ = cobra.MarkFlagRequired(fs, "output")
 }
 
@@ -86,11 +86,11 @@ func (o *compactOptions) Run(cmd *cobra.Command, srcPath string) (err error) {
 	defer dst.Close()
 
 	// run compaction, capturing the entry count observed during the walk.
-	var srcKeys uint64
-	report := func(keys uint64) {
-		srcKeys = keys
-		if o.progressInterval > 0 && keys%o.progressInterval == 0 {
-			fmt.Fprintf(cmd.OutOrStdout(), "compacted %d keys...\n", keys)
+	var srcEntries uint64
+	report := func(entries uint64) {
+		srcEntries = entries
+		if o.progressInterval > 0 && entries%o.progressInterval == 0 {
+			fmt.Fprintf(cmd.OutOrStdout(), "compacted %d entries...\n", entries)
 		}
 	}
 	if err := gneiss.Compact(dst, src, o.txMaxSize, report); err != nil {
@@ -98,7 +98,7 @@ func (o *compactOptions) Run(cmd *cobra.Command, srcPath string) (err error) {
 	}
 
 	// post-verify is always on: clean Check on dst + entry counts equal to src.
-	if err := verifyCompact(dst, srcKeys); err != nil {
+	if err := verifyCompact(dst, srcEntries); err != nil {
 		return err
 	}
 
@@ -118,21 +118,21 @@ func (o *compactOptions) Run(cmd *cobra.Command, srcPath string) (err error) {
 // clean on dst and the dst entry count (buckets + keys, the same unit
 // Compact reports via its progress callback) must equal the count observed
 // during the copy walk.
-func verifyCompact(dst *gneiss.DB, srcKeys uint64) error {
-	var dstKeys uint64
+func verifyCompact(dst *gneiss.DB, srcEntries uint64) error {
+	var dstEntries uint64
 	err := dst.View(func(tx *gneiss.Tx) error {
 		for err := range tx.Check() {
 			return fmt.Errorf("compact verify: destination check failed: %w", err)
 		}
 		return tx.ForEach(func(_ []byte, b *gneiss.Bucket) error {
-			return countCompactEntries(b, &dstKeys)
+			return countCompactEntries(b, &dstEntries)
 		})
 	})
 	if err != nil {
 		return err
 	}
-	if dstKeys != srcKeys {
-		return fmt.Errorf("compact verify: key count mismatch: src=%d dst=%d", srcKeys, dstKeys)
+	if dstEntries != srcEntries {
+		return fmt.Errorf("compact verify: entry count mismatch: src=%d dst=%d", srcEntries, dstEntries)
 	}
 	return nil
 }

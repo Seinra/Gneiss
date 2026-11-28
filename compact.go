@@ -9,7 +9,7 @@ package gneiss
 // entries (buckets and keys) copied so far. It is variadic so existing
 // three-argument callers keep compiling unchanged.
 // TODO: merge with: https://github.com/etcd-io/etcd/blob/b7f0f52a16dbf83f18ca1d803f7892d750366a94/mvcc/backend/backend.go#L349
-func Compact(dst, src *DB, txMaxSize int64, progress ...func(keys uint64)) error {
+func Compact(dst, src *DB, txMaxSize int64, progress ...func(entries uint64)) error {
 	// commit regularly, or we'll run out of memory for large datasets if using one transaction.
 	var size int64
 	tx, err := dst.Begin(true)
@@ -22,15 +22,15 @@ func Compact(dst, src *DB, txMaxSize int64, progress ...func(keys uint64)) error
 		}
 	}()
 
-	var report func(keys uint64)
+	var report func(entries uint64)
 	if len(progress) > 0 {
 		report = progress[0]
 	}
-	var keys uint64
+	var entries uint64
 	if err := walk(src, func(keyPath [][]byte, k, v []byte, seq uint64) error {
-		keys++
+		entries++
 		if report != nil {
-			report(keys)
+			report(entries)
 		}
 		// On each key/value, check if we have exceeded tx size.
 		sz := int64(len(k) + len(v))

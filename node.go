@@ -280,13 +280,15 @@ func (n *node) writeSize() int {
 	return uncompressed
 }
 
-// DecodeIfLeafPage returns a decoded heap image when page holds a leaf
-// frame, or page unchanged otherwise. It is the fail-closed twin of
-// decodeLeafPage for read-only verifiers (Tx.Check): corrupt frames return
-// an error wrapping pagecodec.ErrCorrupt instead of panicking, so the
-// caller reports corruption as data. Inline bucket pages (the bucket's own
-// fake page, never compressed) are returned as-is.
-func DecodeIfLeafPage(bucket *Bucket, page *common.Page) (*common.Page, error) {
+// DecodeBucketLeafPage returns a decoded heap image when page holds a leaf
+// frame, or page unchanged otherwise. It is the bucket-aware seam for
+// read-only verifiers (Tx.Check); the buffer-aware twin lives in
+// pagecodec.DecodeIfLeafPage and serves surgeon and page printing, which
+// work from raw page images without a bucket. Corrupt frames return an
+// error wrapping pagecodec.ErrCorrupt instead of panicking, so the caller
+// reports corruption as data. Inline bucket pages (the bucket's own fake
+// page, never compressed) are returned as-is.
+func DecodeBucketLeafPage(bucket *Bucket, page *common.Page) (*common.Page, error) {
 	if bucket == nil || bucket.tx == nil || bucket.tx.db == nil || !page.IsLeafPage() {
 		return page, nil
 	}
@@ -312,7 +314,7 @@ func DecodeIfLeafPage(bucket *Bucket, page *common.Page) (*common.Page, error) {
 // rest of the read path (FastCheck, misplaced headers) corruption is
 // unrecoverable here, and pagecodec fails closed on any mismatch.
 func decodeLeafPage(bucket *Bucket, page *common.Page) *common.Page {
-	decoded, err := DecodeIfLeafPage(bucket, page)
+	decoded, err := DecodeBucketLeafPage(bucket, page)
 	if err != nil {
 		panic(fmt.Sprintf("gneiss: page %d leaf frame corrupt: %v", page.Id(), err))
 	}

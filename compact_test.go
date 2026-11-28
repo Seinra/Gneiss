@@ -115,8 +115,8 @@ func TestCompact(t *testing.T) {
 		defer dst.Close()
 
 		var got []uint64
-		require.NoError(t, gneiss.Compact(dst, srcRO, 65536, func(keys uint64) {
-			got = append(got, keys)
+		require.NoError(t, gneiss.Compact(dst, srcRO, 65536, func(entries uint64) {
+			got = append(got, entries)
 		}))
 		require.NotEmpty(t, got)
 		require.Equal(t, wantTotal, got[len(got)-1], "progress total must equal entries copied")
@@ -167,9 +167,9 @@ func TestCompact(t *testing.T) {
 
 		var total uint64
 		var calls int
-		require.NoError(t, gneiss.Compact(dst, srcRO, 65536, func(keys uint64) {
+		require.NoError(t, gneiss.Compact(dst, srcRO, 65536, func(entries uint64) {
 			calls++
-			total = keys
+			total = entries
 		}))
 		require.Equal(t, 0, calls)
 		require.Equal(t, uint64(0), total)
@@ -192,8 +192,8 @@ func TestCompact(t *testing.T) {
 			require.NoError(t, err)
 			defer dst.Close()
 			var total uint64
-			require.NoError(t, gneiss.Compact(dst, srcRO, txMaxSize, func(keys uint64) {
-				total = keys
+			require.NoError(t, gneiss.Compact(dst, srcRO, txMaxSize, func(entries uint64) {
+				total = entries
 			}))
 			require.Equal(t, wantTotal, countEntries(t, dst))
 			checkClean(t, dst)
@@ -272,8 +272,8 @@ func TestVerifyCompact(t *testing.T) {
 			defer dst.Close()
 
 			var reported uint64
-			require.NoError(t, gneiss.Compact(dst, srcRO, 65536, func(keys uint64) {
-				reported = keys
+			require.NoError(t, gneiss.Compact(dst, srcRO, 65536, func(entries uint64) {
+				reported = entries
 			}))
 			require.Equal(t, wantTotal, reported, "walk count is the verify baseline")
 			checkClean(t, dst)

@@ -70,6 +70,14 @@ func TestUpdateCAS(t *testing.T) {
 		require.Equal(t, []byte("v"), getCASValue(t, db, "s", "new"))
 	})
 
+	t.Run("empty expected matches missing key like nil", func(t *testing.T) {
+		db := openCASTestDB(t)
+		seedCASBucket(t, db, "s", map[string]string{})
+
+		require.NoError(t, db.UpdateCAS([]byte("s"), []byte("new"), []byte{}, []byte("v")))
+		require.Equal(t, []byte("v"), getCASValue(t, db, "s", "new"))
+	})
+
 	t.Run("conflict aborts leaving value intact", func(t *testing.T) {
 		db := openCASTestDB(t)
 		seedCASBucket(t, db, "s", map[string]string{"k": "v0"})
@@ -181,6 +189,27 @@ func TestUpdateCASWithRetry(t *testing.T) {
 		}, 2)
 		require.Error(t, err)
 		require.True(t, errors.Is(err, gerr.ErrCASConflict), "expected ErrCASConflict, got %v", err)
+	})
+
+	t.Run("non-positive maxRetries means a single attempt", func(t *testing.T) {
+		for _, maxRetries := range []int{-1, 0} {
+			db := openCASTestDB(t)
+			seedCASBucket(t, db, "s", map[string]string{"k": "v0"})
+
+			calls := 0
+			err := db.UpdateCASWithRetry([]byte("s"), []byte("k"), func(current []byte) ([]byte, error) {
+				calls++
+				if werr := db.Update(func(tx *gneiss.Tx) error {
+					return tx.Bucket([]byte("s")).Put([]byte("k"), append(append([]byte(nil), current...), []byte("x")...))
+				}); werr != nil {
+					return nil, werr
+				}
+				return []byte("never"), nil
+			}, maxRetries)
+			require.Error(t, err, "maxRetries=%d", maxRetries)
+			require.True(t, errors.Is(err, gerr.ErrCASConflict), "maxRetries=%d: expected ErrCASConflict, got %v", maxRetries, err)
+			require.Equal(t, 1, calls, "maxRetries=%d must attempt exactly once", maxRetries)
+		}
 	})
 
 	t.Run("updateFn error aborts without retry", func(t *testing.T) {

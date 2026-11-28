@@ -487,7 +487,13 @@ func TestTx_Check_CompressedLeafCorruptFrame(t *testing.T) {
 	leaf, buf, err := guts_cli.ReadPage(db.Path(), uint64(victim))
 	require.NoError(t, err)
 	require.True(t, leaf.IsLeafPage())
-	flip := int(common.PageHeaderSize) + 30
+	// flipOffset targets the compLen/checksum region of the frame
+	// (magic u32 | version u32 | origLen u32 | compLen u32 | checksum u64):
+	// PageHeaderSize+30 lands past the length fields inside checksum/lz4
+	// bytes, so the header still parses and the failure surfaces as a
+	// checksum/decode corruption rather than a short-frame error.
+	const flipOffset = int(common.PageHeaderSize) + 30
+	flip := flipOffset
 	require.Less(t, flip, len(buf))
 	buf[flip] ^= 0xff
 	require.NoError(t, guts_cli.WritePage(db.Path(), buf))
