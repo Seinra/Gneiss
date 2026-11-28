@@ -212,6 +212,18 @@ func (c *Cursor) last() {
 // next moves to the next leaf element and returns the key and value.
 // If the cursor is at the last leaf element then it stays there and returns nil.
 func (c *Cursor) next() (key []byte, value []byte, flags uint32) {
+	// S1 fast-path: the stack top is the cached leaf. Moving inside it needs
+	// no climb and no descent; the slow path below would reach the same
+	// state (break at top, no-op truncate, leaf no-op in goToFirst).
+	if n := len(c.stack); n > 0 {
+		if top := &c.stack[n-1]; top.isLeaf() {
+			if cnt := top.count(); cnt > 0 && top.index+1 < cnt {
+				top.index++
+				return c.keyValue()
+			}
+		}
+	}
+
 	for {
 		// Attempt to move over one element until we're successful.
 		// Move up the stack as we hit the end of each page in our stack.
@@ -248,6 +260,22 @@ func (c *Cursor) next() (key []byte, value []byte, flags uint32) {
 // prev moves the cursor to the previous item in the bucket and returns its key and value.
 // If the cursor is at the beginning of the bucket then a nil key and value are returned.
 func (c *Cursor) prev() (key []byte, value []byte, flags uint32) {
+	// S1+S2 fast-path: intra-page Prev stays O(1) with no climb and no
+	// re-descend via last(). The slow path below reaches the same state for
+	// this case (break at top, no-op truncate, leaf no-op in last), so this
+	// is purely a descent/climb skip, not a behavior change. Cross-page
+	// steps still fall through to the climb + last() descent below: without
+	// on-disk sibling links (format untouched) one descent per leaf crossed
+	// is inherent, amortized O(1) per key over a full reverse scan.
+	if n := len(c.stack); n > 0 {
+		if top := &c.stack[n-1]; top.isLeaf() {
+			if cnt := top.count(); cnt > 0 && top.index > 0 && top.index <= cnt {
+				top.index--
+				return c.keyValue()
+			}
+		}
+	}
+
 	for {
 		// Attempt to move back one element until we're successful.
 		// Move up the stack as we hit the beginning of each page in our stack.

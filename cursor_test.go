@@ -1001,6 +1001,74 @@ func TestCursor_QuickCheck_BucketsOnly_Reverse(t *testing.T) {
 	}
 }
 
+// TestCursor_T2_ReverseMultiPage_IntraPage pins P4 S1+S2 (T2): full reverse
+// traversal over a multi-page bucket plus intra-page Next/Prev single steps
+// around a mid key. Characterization lock for the leaf fast-path: the
+// optimization must preserve exact observable behavior.
+func TestCursor_T2_ReverseMultiPage_IntraPage(t *testing.T) {
+	db := btesting.MustCreateDBWithOption(t, &gneiss.Options{PageSize: 4096})
+
+	const nkeys = 5000
+	key := func(i int) []byte { return []byte(fmt.Sprintf("%06d", i)) }
+	val := bytes.Repeat([]byte("v"), 128)
+
+	err := db.Update(func(tx *gneiss.Tx) error {
+		b, err := tx.CreateBucket([]byte("widgets"))
+		require.NoError(t, err)
+		for i := 0; i < nkeys; i++ {
+			require.NoError(t, b.Put(key(i), val))
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	err = db.View(func(tx *gneiss.Tx) error {
+		b := tx.Bucket([]byte("widgets"))
+		c := b.Cursor()
+
+		// 1. Full reverse over many leaf pages: exact order, then sticky nil.
+		k, v := c.Last()
+		require.Equal(t, key(nkeys-1), k)
+		require.Equal(t, val, v)
+		for i := nkeys - 2; i >= 0; i-- {
+			k, v = c.Prev()
+			require.Equal(t, key(i), k, "reverse step %d", i)
+			require.Equal(t, val, v)
+		}
+		k, _ = c.Prev()
+		require.Nil(t, k)
+		k, _ = c.Prev()
+		require.Nil(t, k)
+
+		// 2. Intra-page single steps around a mid key: neighbors exact and
+		// Next/Prev round-trips return to the same key.
+		mid := nkeys / 2
+		k, _ = c.Seek(key(mid))
+		require.Equal(t, key(mid), k)
+		k, _ = c.Prev()
+		require.Equal(t, key(mid-1), k)
+		k, _ = c.Next()
+		require.Equal(t, key(mid), k)
+		k, _ = c.Next()
+		require.Equal(t, key(mid+1), k)
+		k, _ = c.Prev()
+		require.Equal(t, key(mid), k)
+
+		// 3. Forward symmetry: full forward scan still exact.
+		k, _ = c.First()
+		require.Equal(t, key(0), k)
+		for i := 1; i < nkeys; i++ {
+			k, _ = c.Next()
+			require.Equal(t, key(i), k, "forward step %d", i)
+		}
+		k, _ = c.Next()
+		require.Nil(t, k)
+
+		return nil
+	})
+	require.NoError(t, err)
+}
+
 func ExampleCursor() {
 	// Open the database.
 	db, err := gneiss.Open(tempfile(), 0600, nil)
