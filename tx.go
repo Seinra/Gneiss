@@ -581,8 +581,13 @@ func (tx *Tx) write() error {
 		return err
 	}
 
-	// Ignore file sync if flag is set on DB.
-	if !tx.db.NoSync || common.IgnoreNoSync {
+	// R5 group-commit, opción A WAL-aware (S1+S4): when the WAL sidecar is
+	// active the data-file fdatasync here is redundant. The WAL commit
+	// fsync makes the page images durable, and the meta fdatasync in
+	// writeMeta flushes this same file's data pages too, so a grouped
+	// commit pays exactly 1 WAL-fsync + 1 meta-fsync. With wal==nil keep
+	// the legacy data+meta syncs. NoSync still skips every fsync.
+	if tx.db.wal == nil && (!tx.db.NoSync || common.IgnoreNoSync) {
 		// gofail: var beforeSyncDataPages struct{}
 		if err := fdatasync(tx.db); err != nil {
 			lg.Errorf("[GOOS: %s, GOARCH: %s] fdatasync failed: %v", runtime.GOOS, runtime.GOARCH, err)
@@ -648,7 +653,10 @@ func (tx *Tx) writeMeta() error {
 	// R1 WAL sidecar (S1): the commit record (raw meta page bytes) plus
 	// the WAL fsync precede the meta write. Order: data → WAL+fsync →
 	// meta+fsync. NoSync governs both files: when set, neither fsyncs.
+	// DB.NoSync is mutable after Open, so refresh the WAL sync flag from
+	// it before every commit (all commits run under the writer lock).
 	if tx.db.wal != nil {
+		tx.db.wal.SetDoSync(!tx.db.NoSync || common.IgnoreNoSync)
 		if err := tx.db.wal.Commit(uint64(tx.meta.Txid()), buf); err != nil {
 			lg.Errorf("wal commit failed, txid: %d: %v", tx.meta.Txid(), err)
 			return err
