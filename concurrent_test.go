@@ -954,3 +954,214 @@ func executeLongRunningRead(t *testing.T, name string, db *gneiss.DB, bucket []b
 
 	return err
 }
+
+const (
+	nonblockBucketName    = "nonblock"
+	nonblockMarkerKey     = "marker"
+	nonblockInitialMmap   = 1 << 15
+	nonblockFillKeyCount  = 200
+	nonblockFillKeySize   = 1024
+	nonblockWriterTimeout = 15 * time.Second
+)
+
+func openNonblockDB(t *testing.T) *gneiss.DB {
+	t.Helper()
+	db := mustCreateDB(t, &gneiss.Options{
+		PageSize:        4096,
+		InitialMmapSize: nonblockInitialMmap,
+	})
+	return db
+}
+
+func seedNonblockDB(t *testing.T, db *gneiss.DB) {
+	t.Helper()
+	err := db.Update(func(tx *gneiss.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists([]byte(nonblockBucketName))
+		if err != nil {
+			return err
+		}
+		return bucket.Put([]byte(nonblockMarkerKey), []byte("v0"))
+	})
+	require.NoError(t, err)
+}
+
+func forceNonblockRemap(t *testing.T, db *gneiss.DB, marker string) {
+	t.Helper()
+	err := db.Update(func(tx *gneiss.Tx) error {
+		bucket := tx.Bucket([]byte(nonblockBucketName))
+		for index := 0; index < nonblockFillKeyCount; index++ {
+			fillKey := fmt.Sprintf("fill_%04d", index)
+			fillValue := bytes.Repeat([]byte{byte(index % 251)}, nonblockFillKeySize)
+			if err := bucket.Put([]byte(fillKey), fillValue); err != nil {
+				return err
+			}
+		}
+		return bucket.Put([]byte(nonblockMarkerKey), []byte(marker))
+	})
+	require.NoError(t, err)
+}
+
+func readNonblockMarker(t *testing.T, tx *gneiss.Tx) string {
+	t.Helper()
+	return string(tx.Bucket([]byte(nonblockBucketName)).Get([]byte(nonblockMarkerKey)))
+}
+
+// TestNonblockReadersDuringRemap verifies T4 piece 1: a remap (grow) must
+// not wait for open read transactions. The writer commits while a long
+// reader stays open; the reader keeps its snapshot and a later reader
+// observes the write.
+func TestNonblockReadersDuringRemap(t *testing.T) {
+	db := openNonblockDB(t)
+	defer db.Close()
+	seedNonblockDB(t, db)
+
+	reader, err := db.Begin(false)
+	require.NoError(t, err)
+	defer func() {
+		_ = reader.Rollback()
+	}()
+	require.Equal(t, "v0", readNonblockMarker(t, reader))
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- func() error {
+			defer func() {
+				_ = recover()
+			}()
+			return db.Update(func(tx *gneiss.Tx) error {
+				bucket := tx.Bucket([]byte(nonblockBucketName))
+				for index := 0; index < nonblockFillKeyCount; index++ {
+					fillKey := fmt.Sprintf("fill_%04d", index)
+					fillValue := bytes.Repeat([]byte{byte(index % 251)}, nonblockFillKeySize)
+					if err := bucket.Put([]byte(fillKey), fillValue); err != nil {
+						return err
+					}
+				}
+				return bucket.Put([]byte(nonblockMarkerKey), []byte("v1"))
+			})
+		}()
+	}()
+
+	select {
+	case err := <-writeDone:
+		require.NoError(t, err)
+	case <-time.After(nonblockWriterTimeout):
+		t.Fatal("writer blocked by open read tx: remap waited for readers")
+	}
+
+	require.Equal(t, "v0", readNonblockMarker(t, reader))
+	require.NoError(t, reader.Rollback())
+
+	err = db.View(func(tx *gneiss.Tx) error {
+		require.Equal(t, "v1", readNonblockMarker(t, tx))
+		bucket := tx.Bucket([]byte(nonblockBucketName))
+		for index := 0; index < nonblockFillKeyCount; index++ {
+			fillKey := fmt.Sprintf("fill_%04d", index)
+			want := bytes.Repeat([]byte{byte(index % 251)}, nonblockFillKeySize)
+			require.Equal(t, want, bucket.Get([]byte(fillKey)))
+		}
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+// TestMmapGen_RetiredDrain triangulates T4 piece 1 from the retention side:
+// readers open across a forced remap pin the retired generation (>0 while
+// open, data intact on both sides), and the retired set drains to zero as
+// the readers close. A remap with no readers open retires nothing.
+func TestMmapGen_RetiredDrain(t *testing.T) {
+	db := openNonblockDB(t)
+	defer db.Close()
+	seedNonblockDB(t, db)
+	require.Equal(t, 0, db.RetiredMmapCount())
+
+	first, err := db.Begin(false)
+	require.NoError(t, err)
+	defer func() {
+		_ = first.Rollback()
+	}()
+	second, err := db.Begin(false)
+	require.NoError(t, err)
+	defer func() {
+		_ = second.Rollback()
+	}()
+	require.Equal(t, "v0", readNonblockMarker(t, first))
+	require.Equal(t, "v0", readNonblockMarker(t, second))
+
+	forceNonblockRemap(t, db, "v1")
+
+	pinned := db.RetiredMmapCount()
+	require.Greater(t, pinned, 0)
+	require.Equal(t, "v0", readNonblockMarker(t, first))
+	require.Equal(t, "v0", readNonblockMarker(t, second))
+	require.NoError(t, first.Rollback())
+	require.Equal(t, pinned, db.RetiredMmapCount())
+	require.Equal(t, "v0", readNonblockMarker(t, second))
+	require.NoError(t, second.Rollback())
+	require.Equal(t, 0, db.RetiredMmapCount())
+
+	forceNonblockRemap(t, db, "v2")
+	require.Equal(t, 0, db.RetiredMmapCount())
+
+	err = db.View(func(tx *gneiss.Tx) error {
+		require.Equal(t, "v2", readNonblockMarker(t, tx))
+		bucket := tx.Bucket([]byte(nonblockBucketName))
+		for index := 0; index < nonblockFillKeyCount; index++ {
+			fillKey := fmt.Sprintf("fill_%04d", index)
+			want := bytes.Repeat([]byte{byte(index % 251)}, nonblockFillKeySize)
+			require.Equal(t, want, bucket.Get([]byte(fillKey)))
+		}
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+// TestCloseWithPinnedReaders_DrainsMapping (W2 regression probe): Close with
+// open read transactions must retire the current generation (bump mmapGen)
+// so the pinned mapping drains to zero once those readers close, instead of
+// leaking one mapping per Close-with-readers.
+func TestCloseWithPinnedReaders_DrainsMapping(t *testing.T) {
+	db := openNonblockDB(t)
+	seedNonblockDB(t, db)
+	require.Equal(t, 0, db.RetiredMmapCount())
+
+	reader, err := db.Begin(false)
+	require.NoError(t, err)
+	require.Equal(t, "v0", readNonblockMarker(t, reader))
+
+	// Close while the reader is open: the current mapping must be retired
+	// (not leaked), still serve the reader's snapshot, and drain once the
+	// reader closes.
+	require.NoError(t, db.Close())
+	require.Equal(t, 1, db.RetiredMmapCount())
+	require.Equal(t, "v0", readNonblockMarker(t, reader))
+	require.NoError(t, reader.Rollback())
+	require.Equal(t, 0, db.RetiredMmapCount())
+}
+
+// TestTxPage_UsesSnapshot (W1 regression probe): Tx.Page on a read tx must
+// resolve pages from the tx snapshot, not the current mapping, so a remap
+// concurrent with an open reader cannot diverge from tx.page.
+func TestTxPage_UsesSnapshot(t *testing.T) {
+	db := openNonblockDB(t)
+	defer db.Close()
+	seedNonblockDB(t, db)
+
+	// Grow the DB past the initial mmap so the root bucket is not inline
+	// and has a real page id.
+	forceNonblockRemap(t, db, "v0")
+
+	reader, err := db.Begin(false)
+	require.NoError(t, err)
+	defer func() { _ = reader.Rollback() }()
+
+	forceNonblockRemap(t, db, "v1")
+
+	bucket := reader.Bucket([]byte(nonblockBucketName))
+	rootPgid := int(bucket.Root())
+	require.Greater(t, rootPgid, 0)
+	info, err := reader.Page(rootPgid)
+	require.NoError(t, err)
+	require.NotNil(t, info)
+	require.Equal(t, rootPgid, info.ID)
+}

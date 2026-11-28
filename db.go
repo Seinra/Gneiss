@@ -172,6 +172,22 @@ type DB struct {
 	mmaplock         sync.RWMutex // Protects mmap access during remapping.
 	statlock         sync.RWMutex // Protects stats access.
 
+	// R2 MVCC piece 1 (T4): generational mappings for non-blocking readers.
+	//
+	// Every successful remap installs a new mapping and bumps mmapGen. A read
+	// transaction snapshots (mmapGen, data, datasz) while holding only a
+	// short RLock and pins its generation in mmapLive until removeTx. A
+	// replaced mapping stays mapped while pinned and is unmapped by handle
+	// once its refcount drains to zero.
+	//
+	// Lock order (total, never inverted): metalock -> mmaplock -> mmapGenMu.
+	// mmapGenMu is a leaf: no other lock is taken while holding it, and
+	// mmap() never takes metalock, so no cycle is possible.
+	mmapGenMu   sync.Mutex
+	mmapGen     uint64
+	mmapLive    map[uint64]int
+	mmapRetired map[uint64]mmapSnapshot
+
 	ops struct {
 		writeAt func(b []byte, off int64) (n int, err error)
 	}
@@ -182,6 +198,15 @@ type DB struct {
 	// Read only mode.
 	// When true, Update() and Begin(true) return ErrDatabaseReadOnly immediately.
 	readOnly bool
+}
+
+// mmapSnapshot is a handle to one installed mapping generation: the byte
+// slice to unmap plus the typed view and size readers snapshot. On Windows
+// dataref is always nil and the handle is the view address.
+type mmapSnapshot struct {
+	dataref []byte
+	data    *[common.MaxMapSize]byte
+	datasz  int
 }
 
 // Path returns the path to currently open database file.
@@ -205,7 +230,9 @@ func (db *DB) String() string {
 // Note: For read/write transactions, ensure the owner has write permission on the created/opened database file, e.g. 0600
 func Open(path string, mode os.FileMode, options *Options) (db *DB, err error) {
 	db = &DB{
-		opened: true,
+		opened:      true,
+		mmapLive:    make(map[uint64]int),
+		mmapRetired: make(map[uint64]mmapSnapshot),
 	}
 
 	// Set default options if no options are provided.
@@ -765,9 +792,26 @@ func (db *DB) mmap(minsz int) (err error) {
 		db.rwtx.root.dereference()
 	}
 
-	// Unmap existing data before continuing.
-	if err = db.munmap(); err != nil {
-		return err
+	// R2 MVCC piece 1 (T4): keep the previous mapping alive while read
+	// transactions still pin it. Fast path (no pins): unmap immediately,
+	// exactly like before. Slow path: retain the handle; the platform
+	// mmap below installs the new mapping and the old one moves to
+	// mmapRetired only after the new mapping validates.
+	db.mmapGenMu.Lock()
+	oldGen := db.mmapGen
+	oldLive := db.mmapLive[oldGen]
+	haveOld := db.data != nil
+	var oldSnap mmapSnapshot
+	if haveOld {
+		oldSnap = mmapSnapshot{dataref: db.dataref, data: db.data, datasz: db.datasz}
+	}
+	db.mmapGenMu.Unlock()
+
+	if haveOld && oldLive == 0 {
+		// Unmap existing data before continuing.
+		if err = db.munmap(); err != nil {
+			return err
+		}
 	}
 
 	// Memory-map the data file as a byte slice.
@@ -778,20 +822,28 @@ func (db *DB) mmap(minsz int) (err error) {
 		return err
 	}
 
-	// Perform unmmap on any error to reset all data fields:
-	// dataref, data, datasz, meta0 and meta1.
-	defer func() {
-		if err != nil {
-			if unmapErr := db.munmap(); unmapErr != nil {
-				err = fmt.Errorf("%w; rollback unmap also failed: %v", err, unmapErr)
+	// Drop the new mapping on any error below and, when the previous
+	// mapping was retained for pinned readers, restore it as current.
+	dropNewMapping := func(failErr error) error {
+		if unmapErr := db.munmap(); unmapErr != nil {
+			return fmt.Errorf("%w; rollback unmap also failed: %v", failErr, unmapErr)
+		}
+		if haveOld && oldLive > 0 {
+			db.dataref = oldSnap.dataref
+			db.data = oldSnap.data
+			db.datasz = oldSnap.datasz
+			if db.data != nil {
+				db.meta0 = db.page(0).Meta()
+				db.meta1 = db.page(1).Meta()
 			}
 		}
-	}()
+		return failErr
+	}
 
 	if db.Mlock {
 		// Don't allow swapping of data file
 		if err := db.mlock(fileSize); err != nil {
-			return err
+			return dropNewMapping(err)
 		}
 	}
 
@@ -806,7 +858,18 @@ func (db *DB) mmap(minsz int) (err error) {
 	err1 := db.meta1.Validate()
 	if err0 != nil && err1 != nil {
 		lg.Errorf("both meta pages are invalid, meta0: %v, meta1: %v", err0, err1)
-		return err0
+		return dropNewMapping(err0)
+	}
+
+	// Publish the new generation; the retained mapping (if any) is now
+	// retired and drains via removeTx.
+	if haveOld {
+		db.mmapGenMu.Lock()
+		if oldLive > 0 {
+			db.mmapRetired[oldGen] = oldSnap
+		}
+		db.mmapGen = oldGen + 1
+		db.mmapGenMu.Unlock()
 	}
 
 	return nil
@@ -833,6 +896,43 @@ func (db *DB) munmap() error {
 	}
 
 	return nil
+}
+
+// closeMappings unmaps the current mapping unless read transactions still
+// pin it. A pinned current mapping moves to mmapRetired and is unmapped
+// by handle when its refcount drains, even after the file is closed.
+// Entries already retired always have pins by construction and stay mapped.
+func (db *DB) closeMappings() error {
+	db.mmapGenMu.Lock()
+	pinned := 0
+	if db.mmapLive != nil {
+		pinned = db.mmapLive[db.mmapGen]
+	}
+	haveCurrent := db.data != nil
+	var currentSnap mmapSnapshot
+	if haveCurrent {
+		currentSnap = mmapSnapshot{dataref: db.dataref, data: db.data, datasz: db.datasz}
+		if pinned > 0 {
+			if db.mmapRetired == nil {
+				db.mmapRetired = make(map[uint64]mmapSnapshot)
+			}
+			db.mmapRetired[db.mmapGen] = currentSnap
+			// Retire the generation as well: no new reader can sample it
+			// past Close (beginTx rejects closed DBs), so stragglers that
+			// close later satisfy gen != mmapGen and drain the entry when
+			// their refcount reaches zero. Without the bump the entry
+			// would never satisfy the drain condition and leak one mapping
+			// per Close-with-open-readers.
+			db.mmapGen++
+		}
+	}
+	db.mmapGenMu.Unlock()
+
+	if haveCurrent && pinned > 0 {
+		db.invalidate()
+		return nil
+	}
+	return db.munmap()
 }
 
 // mmapSize determines the appropriate size for the mmap given the current size
@@ -948,9 +1048,10 @@ func (db *DB) init() error {
 	return nil
 }
 
-// Close releases all database resources.
-// It will block waiting for any open transactions to finish
-// before closing the database and returning.
+// Close releases all database resources. It blocks waiting for an open
+// write transaction, but not for open read transactions: readers observe
+// their own snapshot, and a mapping pinned by readers at Close time is
+// retired and unmapped by handle once its refcount drains.
 func (db *DB) Close() error {
 	db.rwlock.Lock()
 	defer db.rwlock.Unlock()
@@ -977,8 +1078,10 @@ func (db *DB) close() error {
 	db.ops.writeAt = nil
 
 	var errs []error
-	// Close the mmap.
-	if err := db.munmap(); err != nil {
+	// Close the current and retired mappings. Generations still pinned by
+	// open read transactions stay mapped and are unmapped by handle when
+	// the last reader closes, even after the file is closed.
+	if err := db.closeMappings(); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -1101,9 +1204,9 @@ func (db *DB) beginTx() (*Tx, error) {
 	// write transaction will obtain them.
 	db.metalock.Lock()
 
-	// Obtain a read-only lock on the mmap. When the mmap is remapped it will
-	// obtain a write lock so all transactions must finish before it can be
-	// remapped.
+	// R2 MVCC piece 1 (T4): hold the read-only lock on the mmap only for
+	// the sampling window (microseconds). The remap takes the write lock,
+	// so it only waits out sampling, never whole transactions.
 	db.mmaplock.RLock()
 
 	// Exit if the database is not open yet.
@@ -1124,9 +1227,30 @@ func (db *DB) beginTx() (*Tx, error) {
 	t := &Tx{}
 	t.init(db)
 
+	// Snapshot the current mapping generation under the leaf lock
+	// (order: metalock -> mmaplock -> mmapGenMu) and pin it. The RLock
+	// above blocks a concurrent remap for this window, so the sampled
+	// generation, data and size are mutually consistent.
+	db.mmapGenMu.Lock()
+	if db.mmapLive == nil {
+		db.mmapLive = make(map[uint64]int)
+	}
+	if db.mmapRetired == nil {
+		db.mmapRetired = make(map[uint64]mmapSnapshot)
+	}
+	pinnedGen := db.mmapGen
+	db.mmapLive[pinnedGen]++
+	t.mmapGen = pinnedGen
+	t.mmapData = db.data
+	t.mmapDatasz = db.datasz
+	db.mmapGenMu.Unlock()
+
 	if db.freelist != nil {
 		db.freelist.AddReadonlyTXID(t.meta.Txid())
 	}
+
+	// Release the mmap lock: the transaction now reads via its snapshot.
+	db.mmaplock.RUnlock()
 
 	// Unlock the meta pages.
 	db.metalock.Unlock()
@@ -1183,10 +1307,12 @@ func (db *DB) beginRWTx() (*Tx, error) {
 }
 
 // removeTx removes a transaction from the database.
+//
+// R2 MVCC piece 1 (T4): read transactions no longer hold the mmap RLock
+// (released in beginTx), so there is nothing to unlock here. The snapshot
+// pin is released instead; a retired mapping whose refcount drains to zero
+// is unmapped by handle outside the locks.
 func (db *DB) removeTx(tx *Tx) {
-	// Release the read lock on the mmap.
-	db.mmaplock.RUnlock()
-
 	// Use the meta lock to restrict access to the DB object.
 	db.metalock.Lock()
 
@@ -1194,8 +1320,33 @@ func (db *DB) removeTx(tx *Tx) {
 		db.freelist.RemoveReadonlyTXID(tx.meta.Txid())
 	}
 
+	var retiredSnap mmapSnapshot
+	haveRetired := false
+	db.mmapGenMu.Lock()
+	if liveCount, ok := db.mmapLive[tx.mmapGen]; ok {
+		if liveCount <= 1 {
+			delete(db.mmapLive, tx.mmapGen)
+			if tx.mmapGen != db.mmapGen {
+				if snap, ok := db.mmapRetired[tx.mmapGen]; ok {
+					delete(db.mmapRetired, tx.mmapGen)
+					retiredSnap = snap
+					haveRetired = true
+				}
+			}
+		} else {
+			db.mmapLive[tx.mmapGen] = liveCount - 1
+		}
+	}
+	db.mmapGenMu.Unlock()
+
 	// Unlock the meta pages.
 	db.metalock.Unlock()
+
+	if haveRetired {
+		if err := munmapSnapshot(retiredSnap); err != nil {
+			db.Logger().Errorf("unmapping retired generation %d failed: %v", tx.mmapGen, err)
+		}
+	}
 
 	// Merge statistics.
 	if db.stats != nil {
@@ -1204,6 +1355,15 @@ func (db *DB) removeTx(tx *Tx) {
 		db.stats.TxStats.add(&tx.stats)
 		db.statlock.Unlock()
 	}
+}
+
+// RetiredMmapCount reports how many replaced mappings are still pinned by
+// open read transactions (R2 MVCC observability for tests). It drains to
+// zero once every reader that sampled a retired generation closes.
+func (db *DB) RetiredMmapCount() int {
+	db.mmapGenMu.Lock()
+	defer db.mmapGenMu.Unlock()
+	return len(db.mmapRetired)
 }
 
 // Update executes a function within the context of a read-write managed transaction.

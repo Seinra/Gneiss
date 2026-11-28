@@ -125,3 +125,16 @@ func munmap(db *DB) error {
 	db.datasz = 0
 	return err1
 }
+
+// munmapSnapshot unmaps a retired mapping generation by handle without
+// touching the current DB globals (R2 MVCC piece 1, T4).
+func munmapSnapshot(snap mmapSnapshot) error {
+	if snap.data == nil {
+		return nil
+	}
+	snapAddr := (uintptr)(unsafe.Pointer(&snap.data[0]))
+	if err := syscall.UnmapViewOfFile(snapAddr); err != nil {
+		return os.NewSyscallError("UnmapViewOfFile", err)
+	}
+	return nil
+}

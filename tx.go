@@ -35,6 +35,13 @@ type Tx struct {
 	stats          TxStats
 	commitHandlers []func()
 
+	// R2 MVCC piece 1 (T4): snapshot of the mapping this read transaction
+	// observes. Pinned in db.mmapLive from beginTx until removeTx; the
+	// writer ignores these fields and always uses the current mapping.
+	mmapGen    uint64
+	mmapData   *[common.MaxMapSize]byte
+	mmapDatasz int
+
 	// WriteFlag specifies the flag for write-related methods like WriteTo().
 	// Tx opens the database file with the specified flag to copy the data.
 	//
@@ -386,6 +393,7 @@ func (tx *Tx) close() {
 	tx.meta = nil
 	tx.root = &Bucket{tx: tx}
 	tx.pages = nil
+	tx.mmapData = nil
 }
 
 // Copy writes the entire database to a writer.
@@ -705,10 +713,18 @@ func (tx *Tx) page(id common.Pgid) *common.Page {
 		panic(fmt.Sprintf("pgid (%d) above high water mark (%d)", id, tx.meta.Pgid()))
 	}
 
-	// Otherwise return directly from the mmap.
-	p := tx.db.page(id)
-	p.FastCheck(id)
-	return p
+	// Otherwise return directly from the mmap. Read transactions use their
+	// snapshot so a concurrent remap cannot move the bytes under them;
+	// the writer always uses the current mapping.
+	if tx.writable {
+		page := tx.db.page(id)
+		page.FastCheck(id)
+		return page
+	}
+	snapshotPos := id * common.Pgid(tx.db.pageSize)
+	snapshotPage := (*common.Page)(unsafe.Pointer(&tx.mmapData[snapshotPos]))
+	snapshotPage.FastCheck(id)
+	return snapshotPage
 }
 
 // forEachPage iterates over every page within a given page and executes a function.
@@ -746,8 +762,17 @@ func (tx *Tx) Page(id int) (*common.PageInfo, error) {
 		return nil, berrors.ErrFreePagesNotLoaded
 	}
 
-	// Build the page info.
-	p := tx.db.page(common.Pgid(id))
+	// Build the page info. Prefer the transaction's snapshot over the
+	// current mapping: after a remap (or a Close with pinned readers) the
+	// global mapping may point at a newer generation or nothing at all,
+	// while this read tx still observes its own generation. Writers have
+	// no snapshot and always use the current mapping.
+	var p *common.Page
+	if !tx.writable && tx.mmapData != nil {
+		p = tx.db.pageInBuffer(tx.mmapData[:tx.mmapDatasz], common.Pgid(id))
+	} else {
+		p = tx.db.page(common.Pgid(id))
+	}
 	info := &common.PageInfo{
 		ID:            id,
 		Count:         int(p.Count()),
