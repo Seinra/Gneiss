@@ -22,4 +22,10 @@ cover-*.out
 .codegraph/
 .crystallize/
 .conduit-worktrees/
+# Pin local de proyecto Engram (detección por config, machine-local)
+/.engram/
+# Corpus bench W14 (snapshots sqlite 100M+): nunca se commitean
+/benchdata/
+# WAL sidecars en uso real: se regeneran; el Close limpio los elimina
+*.wal
 

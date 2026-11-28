@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	berrors "github.com/Seinra/gneiss/errors"
 	"github.com/Seinra/gneiss/internal/common"
 	fl "github.com/Seinra/gneiss/internal/freelist"
+	"github.com/Seinra/gneiss/internal/wal"
 )
 
 // The time elapsed between consecutive file locking attempts.
@@ -155,6 +157,9 @@ type DB struct {
 	ops struct {
 		writeAt func(b []byte, off int64) (n int, err error)
 	}
+
+	// wal is the R1 durability sidecar. It is nil on read-only handles.
+	wal *wal.Writer
 
 	// Read only mode.
 	// When true, Update() and Begin(true) return ErrDatabaseReadOnly immediately.
@@ -303,6 +308,19 @@ func Open(path string, mode os.FileMode, options *Options) (db *DB, err error) {
 		_ = db.close()
 		lg.Errorf("failed to map db file (%s): %v", path, err)
 		return nil, err
+	}
+
+	// R1 WAL sidecar (S1): replay WAL-committed transactions newer than the
+	// durable meta before the freelist loads, then open the append handle.
+	// Read-only handles skip both: replay needs write access. Same-process
+	// concurrent opens of one file serialize on the per-path WAL lock;
+	// cross-process opens are already serialized by flock.
+	if !db.readOnly {
+		if err = db.openWAL(); err != nil {
+			_ = db.close()
+			lg.Errorf("failed to open WAL for db file (%s): %v", path, err)
+			return nil, err
+		}
 	}
 
 	if db.PreLoadFreelist {
@@ -488,6 +506,145 @@ func (db *DB) validateFreelist() error {
 
 func (db *DB) hasSyncedFreelist() bool {
 	return db.meta().Freelist() != common.PgidNoFreelist
+}
+
+// walFileSuffix names the WAL sidecar next to the database file.
+const walFileSuffix = ".wal"
+
+// walPath returns the filesystem path of the WAL sidecar.
+func (db *DB) walPath() string {
+	return db.path + walFileSuffix
+}
+
+// walPathLocks serializes the WAL lifecycle (recover → open → close →
+// remove) across same-process handles of one database file. Cross-process
+// opens are already serialized by flock; same-process concurrent opens are
+// not, and the sidecar file has no kernel lock of its own (Windows fails
+// the second open/remove outright). Entries are never removed: distinct
+// database paths per process are bounded.
+var walPathLocksMu sync.Mutex
+var walPathLocks = make(map[string]*sync.Mutex)
+
+func lockWALPath(path string) func() {
+	walPathLocksMu.Lock()
+	mu, ok := walPathLocks[path]
+	if !ok {
+		mu = &sync.Mutex{}
+		walPathLocks[path] = mu
+	}
+	walPathLocksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+// openWAL replays WAL-committed transactions newer than the durable meta
+// and opens the append handle. Lock order is always database locks → path
+// lock (see close), never the reverse, so this must not run under db locks.
+func (db *DB) openWAL() error {
+	unlock := lockWALPath(db.path)
+	defer unlock()
+	if err := db.recoverWAL(); err != nil {
+		return err
+	}
+	syncWAL := !db.NoSync || common.IgnoreNoSync
+	writer, err := wal.OpenWriter(db.walPath(), db.pageSize, syncWAL, db.openFile)
+	if err != nil {
+		return err
+	}
+	db.wal = writer
+	db.wal.MarkSafeUpTo(uint64(db.meta().Txid()))
+	return nil
+}
+
+// recoverWAL replays WAL-committed transactions newer than the durable
+// meta page. It runs once per write-mode Open, after the mmap is up (meta
+// readable) and before the freelist loads (replayed pages visible).
+// A missing WAL file means nothing to replay. A torn tail is ignored by
+// the scanner; fully present but invalid bytes fail closed via ErrCorrupt.
+func (db *DB) recoverWAL() error {
+	records, err := wal.ReadCommitted(db.walPath(), db.pageSize)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	diskTxid := uint64(db.meta().Txid())
+	pending := make([]wal.Committed, 0, len(records))
+	for _, record := range records {
+		if record.TransactionID > diskTxid {
+			pending = append(pending, record)
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	if err := db.growForReplay(pending); err != nil {
+		return err
+	}
+	syncWAL := !db.NoSync || common.IgnoreNoSync
+	if err := wal.ApplyCommitted(db.file, db.pageSize, pending, syncWAL); err != nil {
+		return err
+	}
+	// The replayed meta slots change what db.meta() must return.
+	db.meta0 = db.page(0).Meta()
+	db.meta1 = db.page(1).Meta()
+	if err := db.meta().Validate(); err != nil {
+		return fmt.Errorf("wal replay left invalid meta: %w", err)
+	}
+	return nil
+}
+
+// growForReplay ensures the file and the mapping cover the replayed page
+// extents before ApplyCommitted writes them.
+func (db *DB) growForReplay(pending []wal.Committed) error {
+	var need int64
+	for _, record := range pending {
+		for _, page := range record.Pages {
+			if page.Pgid > uint64(math.MaxInt64)/uint64(db.pageSize) {
+				return fmt.Errorf("wal replay tx %d page %d offset overflows", record.TransactionID, page.Pgid)
+			}
+			if end := (int64(page.Pgid) + int64(page.Overflow) + 1) * int64(db.pageSize); end > need {
+				need = end
+			}
+		}
+	}
+	fileSize, err := db.fileSize()
+	if err != nil {
+		return err
+	}
+	if need <= int64(fileSize) {
+		return nil
+	}
+	if db.MaxSize > 0 && need > int64(db.MaxSize) {
+		return berrors.ErrMaxSizeReached
+	}
+	if err := db.grow(int(need)); err != nil {
+		return err
+	}
+	if need > int64(db.datasz) {
+		return db.mmap(int(need))
+	}
+	return nil
+}
+
+// CheckpointWAL truncates the WAL sidecar up to the last passively marked
+// safe point (see beginRWTx). It is explicit and runs outside the hot
+// commit path.
+//
+// Snapshot (C1) stays caller-owned: take it with Tx.CopyFile under a read
+// transaction, which never blocks writers; this method only discards
+// already-durable WAL prefix (C2 mark + truncate).
+//
+// It must be called without an active write transaction.
+func (db *DB) CheckpointWAL() error {
+	if db.wal == nil {
+		return nil
+	}
+	if db.rwtx != nil {
+		return fmt.Errorf("wal checkpoint: active write transaction")
+	}
+	return db.wal.Truncate(db.wal.SafeUpTo())
 }
 
 func (db *DB) fileSize() (int, error) {
@@ -790,6 +947,33 @@ func (db *DB) close() error {
 		db.file = nil
 	}
 
+	// Close the WAL sidecar. A clean close of a fully opened handle means
+	// every committed WAL record is durable in a meta page, so the sidecar
+	// is redundant: remove it so a later offline surgery or reopen never
+	// replays stale commits. Crash residue (no clean close) keeps the WAL
+	// for replay on next open. Critically, a *failed* open (recover, replay
+	// or sidecar-open error with wal==nil) or any close error must keep the
+	// file: it may hold the only durable copy of pending commits.
+	// Read-only handles never replay, so their WAL (if any) stays put.
+	// The per-path lock serializes against concurrent same-process opens.
+	walPath := db.path
+	hadWAL := db.wal != nil
+	if hadWAL || !db.readOnly {
+		unlockWAL := lockWALPath(walPath)
+		if db.wal != nil {
+			if err := db.wal.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("wal close: %w", err))
+			}
+			db.wal = nil
+		}
+		if !db.readOnly && hadWAL && len(errs) == 0 {
+			if err := os.Remove(db.walPath()); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, fmt.Errorf("wal remove: %w", err))
+			}
+		}
+		unlockWAL()
+	}
+
 	db.path = ""
 
 	if len(errs) > 0 {
@@ -919,6 +1103,11 @@ func (db *DB) beginRWTx() (*Tx, error) {
 	t.init(db)
 	db.rwtx = t
 	db.freelist.ReleasePendingPages()
+	// R1 checkpoint pasivo (C2): in-memory mark, no I/O on the writer.
+	// Everything at or below the durable meta txid is truncatable.
+	if db.wal != nil {
+		db.wal.MarkSafeUpTo(uint64(db.meta().Txid()))
+	}
 	return t, nil
 }
 
