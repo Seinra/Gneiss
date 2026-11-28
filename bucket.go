@@ -62,6 +62,21 @@ type Bucket struct {
 	//
 	// This is non-persisted across transactions so it must be set in every Tx.
 	FillPercent float64
+
+	// CompressLZ4 opts this bucket into lz4 leaf-page compression (R3).
+	// Leaf pages written with the flag set store a pagecodec frame instead of
+	// the raw payload when the frame is strictly smaller, so spilled leaves
+	// occupy fewer pages on disk. Branch pages and inline buckets are never
+	// compressed. Pages stay self-describing: readers decompress transparently
+	// and a database written with the flag reads back identically without it.
+	//
+	// NOTE (R3 follow-up): Tx.Check and the surgeon package read raw page
+	// bytes and do not decode frames yet; on a compressed database they
+	// report false corruption. Run them on uncompressed data until the
+	// decode-aware follow-up lands.
+	//
+	// This is non-persisted across transactions so it must be set in every Tx.
+	CompressLZ4 bool
 }
 
 // newBucket returns a new bucket associated with a transaction.
@@ -794,6 +809,8 @@ func (b *Bucket) Stats() BucketStats {
 }
 
 // forEachPage iterates over every page in a bucket, including inline pages.
+// Compressed leaves are transparently decompressed so stats and walks
+// observe plain leaf images.
 func (b *Bucket) forEachPage(fn func(*common.Page, int, []common.Pgid)) {
 	// If we have an inline page then just use that.
 	if b.page != nil {
@@ -802,7 +819,9 @@ func (b *Bucket) forEachPage(fn func(*common.Page, int, []common.Pgid)) {
 	}
 
 	// Otherwise traverse the page hierarchy.
-	b.tx.forEachPage(b.RootPage(), fn)
+	b.tx.forEachPage(b.RootPage(), func(page *common.Page, depth int, stack []common.Pgid) {
+		fn(decodeLeafPage(b, page), depth, stack)
+	})
 }
 
 // forEachPageNode iterates over every page (or node) in a bucket.
@@ -940,8 +959,10 @@ func (b *Bucket) write() []byte {
 	*bucket = *b.InBucket
 
 	// Convert byte slice to a fake page and write the root node.
+	// Inline pages always use writeRaw: they live inside a parent value and
+	// must stay directly readable.
 	var p = (*common.Page)(unsafe.Pointer(&value[common.BucketHeaderSize]))
-	n.write(p)
+	n.writeRaw(p)
 
 	return value
 }
@@ -1048,7 +1069,10 @@ func (b *Bucket) pageNode(id common.Pgid) (*common.Page, *node) {
 	}
 
 	// Finally lookup the page from the transaction if no node is materialized.
-	return b.tx.page(id), nil
+	// Compressed leaves are transparently decompressed so direct page readers
+	// (cursors, walks) observe plain leaf images. Inline pages never reach
+	// here and are never compressed.
+	return decodeLeafPage(b, b.tx.page(id)), nil
 }
 
 // BucketStats records statistics about resources used by a bucket.

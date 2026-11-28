@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"fmt"
 	"sort"
+	"unsafe"
 
 	"github.com/Seinra/gneiss/internal/common"
+	"github.com/Seinra/gneiss/internal/pagecodec"
 )
 
 // node represents an in-memory, deserialized page.
@@ -161,7 +163,7 @@ func (n *node) del(key []byte) {
 func (n *node) read(p *common.Page) {
 	n.pgid = p.Id()
 	n.isLeaf = p.IsLeafPage()
-	n.inodes = common.ReadInodeFromPage(p)
+	n.inodes = common.ReadInodeFromPage(decodeLeafPage(n.bucket, p))
 
 	// Save first key, so we can find the node in the parent when we spill.
 	if len(n.inodes) > 0 {
@@ -175,7 +177,40 @@ func (n *node) read(p *common.Page) {
 // write writes the items onto one or more pages.
 // The page should have p.id (might be 0 for meta or bucket-inline page) and p.overflow set
 // and the rest should be zeroed.
+// Leaf nodes of buckets with CompressLZ4 set store a pagecodec frame instead
+// of the raw payload when the frame is strictly smaller; branch pages and
+// inline bucket pages (see writeRaw) are never compressed. spill allocates
+// writeSize bytes for p, which may be fewer than the uncompressed payload,
+// so the compressed path renders into a temporary image and copies the final
+// bytes over.
 func (n *node) write(p *common.Page) {
+	common.Assert(p.Count() == 0 && p.Flags() == 0, "node cannot be written into a not empty page")
+	if len(n.inodes) >= 0xFFFF {
+		panic(fmt.Sprintf("inode overflow: %d (pgid=%d)", len(n.inodes), p.Id()))
+	}
+	if !n.compressLeaf() || len(n.inodes) == 0 {
+		n.writeRaw(p)
+		return
+	}
+	headerSize := int(common.PageHeaderSize)
+	rendered := make([]byte, n.size())
+	tmp := (*common.Page)(unsafe.Pointer(&rendered[0]))
+	tmp.SetId(p.Id())
+	tmp.SetFlags(common.LeafPageFlag)
+	tmp.SetCount(uint16(len(n.inodes)))
+	common.WriteInodeToPage(n.inodes, tmp)
+	final := rendered
+	if frame := compressFrame(rendered[headerSize:]); frame != nil {
+		copy(rendered[headerSize:], frame)
+		final = rendered[:headerSize+len(frame)]
+	}
+	copy(common.UnsafeByteSlice(unsafe.Pointer(p), 0, 0, len(final)), final)
+}
+
+// writeRaw serializes the node into p without compression and returns the
+// bytes used. Inline bucket pages always use writeRaw: they are embedded in
+// a parent value and must stay directly readable by cursors.
+func (n *node) writeRaw(p *common.Page) uint32 {
 	common.Assert(p.Count() == 0 && p.Flags() == 0, "node cannot be written into a not empty page")
 
 	// Initialize page.
@@ -192,12 +227,88 @@ func (n *node) write(p *common.Page) {
 
 	// Stop here if there are no items to write.
 	if p.Count() == 0 {
-		return
+		return uint32(common.PageHeaderSize)
 	}
 
-	common.WriteInodeToPage(n.inodes, p)
+	used := common.WriteInodeToPage(n.inodes, p)
 
 	// DEBUG ONLY: n.dump()
+	return used
+}
+
+// compressLeaf reports whether this node serializes through pagecodec:
+// leaf nodes of buckets that opted in with CompressLZ4.
+func (n *node) compressLeaf() bool {
+	return n.isLeaf && n.bucket != nil && n.bucket.CompressLZ4
+}
+
+// compressFrame returns the pagecodec frame for payload, or nil when the
+// frame would not strictly shrink it. The single shared predicate keeps
+// write and writeSize consistent by construction: lz4 block compression is
+// deterministic, so both observe the same decision for the same input.
+func compressFrame(payload []byte) []byte {
+	frame, err := pagecodec.EncodeLeaf(payload)
+	if err != nil || len(frame) >= len(payload) {
+		return nil
+	}
+	return frame
+}
+
+// writeSize returns the exact byte count write will emit for this node,
+// accounting for leaf compression. spill allocates from it so compressed
+// leaves occupy fewer pages on disk.
+func (n *node) writeSize() int {
+	uncompressed := n.size()
+	if !n.compressLeaf() || len(n.inodes) == 0 {
+		return uncompressed
+	}
+	if len(n.inodes) >= 0xFFFF {
+		panic(fmt.Sprintf("inode overflow: %d", len(n.inodes)))
+	}
+	rendered := make([]byte, uncompressed)
+	page := (*common.Page)(unsafe.Pointer(&rendered[0]))
+	page.SetFlags(common.LeafPageFlag)
+	page.SetCount(uint16(len(n.inodes)))
+	common.WriteInodeToPage(n.inodes, page)
+	if frame := compressFrame(rendered[int(common.PageHeaderSize):]); frame != nil {
+		return int(common.PageHeaderSize) + len(frame)
+	}
+	return uncompressed
+}
+
+// decodeLeafPage returns page unchanged, or a decompressed heap image when
+// page holds a pagecodec frame. Inline bucket pages (the bucket's own fake
+// page, never compressed) are returned as-is. Corrupt frames panic: like the
+// rest of the read path (FastCheck, misplaced headers) corruption is
+// unrecoverable here, and pagecodec fails closed on any mismatch.
+func decodeLeafPage(bucket *Bucket, page *common.Page) *common.Page {
+	if bucket == nil || bucket.tx == nil || bucket.tx.db == nil || !page.IsLeafPage() {
+		return page
+	}
+	if bucket.page != nil && page == bucket.page {
+		return page
+	}
+	headerSize := int(common.PageHeaderSize)
+	available := (uint64(page.Overflow()) + 1) * uint64(bucket.tx.db.pageSize)
+	if available < uint64(headerSize) {
+		return page
+	}
+	region := common.UnsafeByteSlice(unsafe.Pointer(page), 0, headerSize, int(available))
+	if !pagecodec.IsEncoded(region) {
+		return page
+	}
+	payload, err := pagecodec.DecodeLeaf(region)
+	if err != nil {
+		panic(fmt.Sprintf("gneiss: page %d leaf frame corrupt: %v", page.Id(), err))
+	}
+	// Size the image by the original payload, not by the compressed
+	// allocation: compression may have saved whole pages, so available can be
+	// smaller than the logical page. Sizing by available would silently
+	// truncate the tail (copy clamps) and corrupt reads.
+	image := make([]byte, headerSize+len(payload))
+	copy(image, common.UnsafeByteSlice(unsafe.Pointer(page), 0, 0, headerSize))
+	copy(image[headerSize:], payload)
+	return (*common.Page)(unsafe.Pointer(&image[0]))
 }
 
 // split breaks up a node into multiple smaller nodes, if appropriate.
@@ -316,8 +427,9 @@ func (n *node) spill() error {
 		// Add node's page to the freelist if it's not new.
 		node.free()
 
-		// Allocate contiguous space for the node.
-		p, err := tx.allocate((node.size() + tx.db.pageSize - 1) / tx.db.pageSize)
+		// Allocate contiguous space for the node. writeSize accounts for leaf
+		// compression, so compressed leaves occupy fewer pages on disk.
+		p, err := tx.allocate((node.writeSize() + tx.db.pageSize - 1) / tx.db.pageSize)
 		if err != nil {
 			return err
 		}
