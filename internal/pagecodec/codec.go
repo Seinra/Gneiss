@@ -18,6 +18,8 @@ import (
 	"hash/fnv"
 
 	"github.com/pierrec/lz4/v4"
+
+	"github.com/Seinra/gneiss/internal/common"
 )
 
 const (
@@ -116,4 +118,31 @@ func DecodeLeaf(input []byte) ([]byte, error) {
 // length and magic only; DecodeLeaf must follow for full validation.
 func IsEncoded(input []byte) bool {
 	return len(input) >= frameHeaderSize && binary.LittleEndian.Uint32(input[0:4]) == leafMagic
+}
+
+// DecodeIfLeafPage returns a decoded heap image when the leaf page image in
+// buf holds a pagecodec frame; otherwise it returns page and buf unchanged.
+// The header is preserved verbatim, so id, flags, count and overflow survive
+// the round trip. A corrupt frame returns an error wrapping ErrCorrupt:
+// callers must fail closed, never guess.
+func DecodeIfLeafPage(page *common.Page, buf []byte) (*common.Page, []byte, error) {
+	if page == nil || !page.IsLeafPage() {
+		return page, buf, nil
+	}
+	headerSize := int(common.PageHeaderSize)
+	if len(buf) < headerSize+frameHeaderSize {
+		return page, buf, nil
+	}
+	region := buf[headerSize:]
+	if !IsEncoded(region) {
+		return page, buf, nil
+	}
+	payload, err := DecodeLeaf(region)
+	if err != nil {
+		return nil, nil, err
+	}
+	image := make([]byte, headerSize+len(payload))
+	copy(image, buf[:headerSize])
+	copy(image[headerSize:], payload)
+	return common.LoadPage(image), image, nil
 }

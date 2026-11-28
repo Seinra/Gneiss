@@ -11,6 +11,7 @@ import (
 
 	"github.com/Seinra/gneiss/internal/common"
 	"github.com/Seinra/gneiss/internal/guts_cli"
+	"github.com/Seinra/gneiss/internal/pagecodec"
 )
 
 type XRay struct {
@@ -32,11 +33,17 @@ func (n XRay) traverse(stack []common.Pgid, visited map[common.Pgid]struct{}, ca
 	if err != nil {
 		return fmt.Errorf("failed reading page (stack %v): %w", stack, err)
 	}
-	err = callback(p, stack)
+	// Encoded leaves decode to a heap image so element iteration and the
+	// callback observe real keys and values; corrupt frames fail closed.
+	dp, _, derr := pagecodec.DecodeIfLeafPage(p, data)
+	if derr != nil {
+		return fmt.Errorf("failed decoding leaf frame (stack %v): %w", stack, derr)
+	}
+	err = callback(dp, stack)
 	if err != nil {
 		return fmt.Errorf("failed callback for page (stack %v): %w", stack, err)
 	}
-	switch p.Typ() {
+	switch dp.Typ() {
 	case "meta":
 		{
 			m := common.LoadPageMeta(data)
@@ -45,16 +52,16 @@ func (n XRay) traverse(stack []common.Pgid, visited map[common.Pgid]struct{}, ca
 		}
 	case "branch":
 		{
-			for i := uint16(0); i < p.Count(); i++ {
-				bpe := p.BranchPageElement(i)
+			for i := uint16(0); i < dp.Count(); i++ {
+				bpe := dp.BranchPageElement(i)
 				if err := n.traverse(append(stack, bpe.Pgid()), visited, callback); err != nil {
 					return err
 				}
 			}
 		}
 	case "leaf":
-		for i := uint16(0); i < p.Count(); i++ {
-			lpe := p.LeafPageElement(i)
+		for i := uint16(0); i < dp.Count(); i++ {
+			lpe := dp.LeafPageElement(i)
 			if lpe.IsBucketEntry() {
 				bkt := lpe.Bucket()
 				if bkt == nil {
