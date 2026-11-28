@@ -947,14 +947,18 @@ func (db *DB) close() error {
 		db.file = nil
 	}
 
-	// Close the WAL sidecar. A clean close means every committed WAL record
-	// is durable in a meta page, so the sidecar is redundant: remove it so a
-	// later offline surgery or reopen never replays stale commits. Crash
-	// residue (no clean close) keeps the WAL for replay on next open.
+	// Close the WAL sidecar. A clean close of a fully opened handle means
+	// every committed WAL record is durable in a meta page, so the sidecar
+	// is redundant: remove it so a later offline surgery or reopen never
+	// replays stale commits. Crash residue (no clean close) keeps the WAL
+	// for replay on next open. Critically, a *failed* open (recover, replay
+	// or sidecar-open error with wal==nil) or any close error must keep the
+	// file: it may hold the only durable copy of pending commits.
 	// Read-only handles never replay, so their WAL (if any) stays put.
 	// The per-path lock serializes against concurrent same-process opens.
 	walPath := db.path
-	if db.wal != nil || !db.readOnly {
+	hadWAL := db.wal != nil
+	if hadWAL || !db.readOnly {
 		unlockWAL := lockWALPath(walPath)
 		if db.wal != nil {
 			if err := db.wal.Close(); err != nil {
@@ -962,7 +966,7 @@ func (db *DB) close() error {
 			}
 			db.wal = nil
 		}
-		if !db.readOnly {
+		if !db.readOnly && hadWAL && len(errs) == 0 {
 			if err := os.Remove(db.walPath()); err != nil && !os.IsNotExist(err) {
 				errs = append(errs, fmt.Errorf("wal remove: %w", err))
 			}

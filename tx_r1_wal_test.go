@@ -424,3 +424,30 @@ func TestR1WAL_CheckpointRejectsActiveWriter(t *testing.T) {
 		t.Fatalf("CheckpointWAL without writer failed: %v", err)
 	}
 }
+
+// TestR1WAL_FailedOpenPreservesWAL proves the R3-001 fix: a failed write-mode
+// open (here: corrupt sidecar) must NOT delete the WAL — it may hold the
+// only durable copy of pending commits. The operator retries and replays.
+func TestR1WAL_FailedOpenPreservesWAL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "preserve.db")
+	db, err := Open(path, 0o600, nil)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	r1PutBaseline(t, db)
+	if err := db.Close(); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+	// Clean close removed the sidecar; plant a corrupt one: non-magic
+	// prefix fails closed in scanCommitted ("not a frame").
+	walPath := path + ".wal"
+	if err := os.WriteFile(walPath, []byte("not-a-wal-file"), 0o600); err != nil {
+		t.Fatalf("plant corrupt WAL failed: %v", err)
+	}
+	if _, err := Open(path, 0o600, nil); err == nil {
+		t.Fatal("reopen with corrupt WAL: expected error, got nil")
+	}
+	if _, err := os.Stat(walPath); err != nil {
+		t.Fatalf("corrupt WAL was deleted by failed open: %v", err)
+	}
+}
