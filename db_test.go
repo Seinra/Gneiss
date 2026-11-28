@@ -956,6 +956,10 @@ func TestDB_Close_PendingTx_RW(t *testing.T) { testDB_Close_PendingTx(t, true) }
 func TestDB_Close_PendingTx_RO(t *testing.T) { testDB_Close_PendingTx(t, false) }
 
 // Ensure that a database cannot close while transactions are open.
+// R2 T4 split the contract: Close still waits for an open write transaction
+// (RW case), but no longer waits for open read transactions — readers keep
+// their snapshot and the pinned mapping is retired and drained once they
+// close (RO case, pinned by TestCloseWithPinnedReaders_DrainsMapping).
 func testDB_Close_PendingTx(t *testing.T, writable bool) {
 	db := btesting.MustCreateDB(t)
 
@@ -976,15 +980,17 @@ func testDB_Close_PendingTx(t *testing.T, writable bool) {
 	// wait for the above goroutine to get scheduled.
 	<-startCh
 
-	// Ensure database hasn't closed.
-	time.Sleep(100 * time.Millisecond)
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Errorf("error from inside goroutine: %v", err)
+	if writable {
+		// Ensure database hasn't closed while the write tx is open.
+		time.Sleep(100 * time.Millisecond)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("error from inside goroutine: %v", err)
+			}
+			t.Fatal("database closed too early")
+		default:
 		}
-		t.Fatal("database closed too early")
-	default:
 	}
 
 	// Commit/close transaction.

@@ -99,3 +99,12 @@ func munmap(db *DB) error {
 	db.datasz = 0
 	return err
 }
+
+// munmapSnapshot unmaps a retired mapping generation by handle without
+// touching the current DB globals (R2 MVCC piece 1, T4).
+func munmapSnapshot(snap mmapSnapshot) error {
+	if snap.dataref == nil {
+		return nil
+	}
+	return unix.Munmap(snap.dataref)
+}
