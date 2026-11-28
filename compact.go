@@ -4,8 +4,12 @@ package gneiss
 // reclaim space that the source database no longer has use for. txMaxSize can be
 // used to limit the transactions size of this process and may trigger intermittent
 // commits. A value of zero will ignore transaction sizes.
+//
+// The optional progress callback is invoked with the cumulative number of
+// entries (buckets and keys) copied so far. It is variadic so existing
+// three-argument callers keep compiling unchanged.
 // TODO: merge with: https://github.com/etcd-io/etcd/blob/b7f0f52a16dbf83f18ca1d803f7892d750366a94/mvcc/backend/backend.go#L349
-func Compact(dst, src *DB, txMaxSize int64) error {
+func Compact(dst, src *DB, txMaxSize int64, progress ...func(keys uint64)) error {
 	// commit regularly, or we'll run out of memory for large datasets if using one transaction.
 	var size int64
 	tx, err := dst.Begin(true)
@@ -18,7 +22,16 @@ func Compact(dst, src *DB, txMaxSize int64) error {
 		}
 	}()
 
-	if err := walk(src, func(keys [][]byte, k, v []byte, seq uint64) error {
+	var report func(keys uint64)
+	if len(progress) > 0 {
+		report = progress[0]
+	}
+	var keys uint64
+	if err := walk(src, func(keyPath [][]byte, k, v []byte, seq uint64) error {
+		keys++
+		if report != nil {
+			report(keys)
+		}
 		// On each key/value, check if we have exceeded tx size.
 		sz := int64(len(k) + len(v))
 		if size+sz > txMaxSize && txMaxSize != 0 {
@@ -37,7 +50,7 @@ func Compact(dst, src *DB, txMaxSize int64) error {
 		size += sz
 
 		// Create bucket on the root transaction if this is the first level.
-		nk := len(keys)
+		nk := len(keyPath)
 		if nk == 0 {
 			bkt, err := tx.CreateBucket(k)
 			if err != nil {
@@ -50,9 +63,9 @@ func Compact(dst, src *DB, txMaxSize int64) error {
 		}
 
 		// Create buckets on subsequent levels, if necessary.
-		b := tx.Bucket(keys[0])
+		b := tx.Bucket(keyPath[0])
 		if nk > 1 {
-			for _, k := range keys[1:] {
+			for _, k := range keyPath[1:] {
 				b = b.Bucket(k)
 			}
 		}
