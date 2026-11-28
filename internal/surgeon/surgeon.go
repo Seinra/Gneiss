@@ -47,11 +47,19 @@ func ClearPageElements(path string, pgId common.Pgid, start, end int, abandonFre
 
 	// Encoded leaves decode to a heap image so indices address real
 	// elements; corrupt frames fail closed instead of scrambling the frame.
-	dp, dbuf, derr := pagecodec.DecodeIfLeafPage(p, buf)
-	if derr != nil {
-		return false, fmt.Errorf("decode leaf frame failed: %w", derr)
+	// Detect the frame explicitly via its magic: DecodeIfLeafPage returns
+	// a heap image for frames and the input page otherwise, so comparing
+	// pointers would hide this branch behind an implicit contract.
+	encoded := p.IsLeafPage() && pagecodec.IsEncoded(buf[int(common.PageHeaderSize):])
+	dp, dbuf := p, buf
+	if encoded {
+		var derr error
+		dp, dbuf, derr = pagecodec.DecodeIfLeafPage(p, buf)
+		if derr != nil {
+			return false, fmt.Errorf("decode leaf frame failed: %w", derr)
+		}
 	}
-	wasEncoded := dp != p
+	wasEncoded := encoded
 
 	elementCnt := int(dp.Count())
 

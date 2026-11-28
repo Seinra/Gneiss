@@ -143,7 +143,7 @@ func (db *DB) compactToTemp() (string, uint64, error) {
 	}()
 
 	var srcCount uint64
-	if err := Compact(tmpDB, db, 0, func(keys uint64) { srcCount = keys }); err != nil {
+	if err := Compact(tmpDB, db, 0, func(entries uint64) { srcCount = entries }); err != nil {
 		return "", 0, fmt.Errorf("vacuum: compact: %w", err)
 	}
 	if err := vacuumCheckClean(tmpDB); err != nil {

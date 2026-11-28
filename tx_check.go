@@ -208,7 +208,7 @@ func (tx *Tx) recursivelyCheckBucketPage(
 		}
 		return maxKeyInSubtree
 	case p.IsLeafPage():
-		dp, derr := DecodeIfLeafPage(b, p)
+		dp, derr := DecodeBucketLeafPage(b, p)
 		if derr != nil {
 			ch <- derr
 			return nil
@@ -345,7 +345,7 @@ func (hexKvStringer) ValueToString(value []byte) string {
 }
 
 func firstKey(bucket *Bucket, p *common.Page) []byte {
-	dp, err := DecodeIfLeafPage(bucket, p)
+	dp, err := DecodeBucketLeafPage(bucket, p)
 	if err != nil {
 		// Fail closed downstream: the recursive walk decodes the same page
 		// and reports the corruption there, so return nil here and skip only

@@ -70,8 +70,9 @@ type Bucket struct {
 	// compressed. Pages stay self-describing: readers decompress transparently
 	// and a database written with the flag reads back identically without it.
 	//
-	// NOTE (R3 follow-up landed in F1): Tx.Check, surgeon/xray and the
-	// page/inspect CLI decode frames via DecodeIfLeafPage (fail-closed).
+	// NOTE (R3 follow-up landed in F1): Tx.Check decodes frames via
+	// DecodeBucketLeafPage, and surgeon/xray plus the page/inspect CLI via
+	// pagecodec.DecodeIfLeafPage (fail-closed).
 	//
 	// This is non-persisted across transactions so it must be set in every Tx.
 	CompressLZ4 bool

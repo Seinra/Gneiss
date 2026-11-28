@@ -19,9 +19,11 @@ import (
 // be called from inside a Batch/Update/View function (they open their own
 // transactions).
 //
-// All helpers compare with bytes.Equal: nil and empty both match a missing
-// key (bytes.Equal(nil, []byte{}) == true); any non-empty expected never
-// matches a missing key.
+// Comparison semantics differ per helper: UpdateCAS compares stored values
+// with bytes.Equal (nil and empty both match a missing key; any non-empty
+// expected never matches it); CreateOnly checks key existence via cursor
+// Seek and performs no value comparison; PutAutoKey performs no comparison
+// and always allocates a fresh key.
 
 // UpdateCAS writes newVal to key in bucket only when the current value
 // equals expected. On mismatch the transaction rolls back, the stored
@@ -55,11 +57,16 @@ func (db *DB) CreateOnly(bucket, key, val []byte) error {
 	})
 }
 
+// autoKeyWidth is the zero-padded decimal width of PutAutoKey keys: 20 is
+// the digit count of math.MaxUint64 (18446744073709551615), so every
+// sequence value fits and keys sort lexicographically in insertion order.
+const autoKeyWidth = 20
+
 // PutAutoKey appends val under a fresh unique key in bucket and returns the
-// generated key. The key is the bucket sequence formatted as 20 zero-padded
-// decimal digits, so keys sort lexicographically in insertion order and
-// concurrent appends never collide (single writer + NextSequence). The
-// bucket is created when missing.
+// generated key. The key is the bucket sequence formatted as autoKeyWidth
+// zero-padded decimal digits, so keys sort lexicographically in insertion
+// order and concurrent appends never collide (single writer + NextSequence).
+// The bucket is created when missing.
 func (db *DB) PutAutoKey(bucket, val []byte) ([]byte, error) {
 	var autoKey []byte
 	err := db.Update(func(tx *Tx) error {
@@ -71,7 +78,7 @@ func (db *DB) PutAutoKey(bucket, val []byte) ([]byte, error) {
 		if err != nil {
 			return err
 		}
-		autoKey = []byte(fmt.Sprintf("%020d", seq))
+		autoKey = []byte(fmt.Sprintf("%0*d", autoKeyWidth, seq))
 		return b.Put(autoKey, val)
 	})
 	if err != nil {
@@ -101,29 +108,32 @@ func (db *DB) UpdateCASWithRetry(bucket, key []byte, updateFn func(current []byt
 	if attempts < 1 {
 		attempts = 1
 	}
+	var lastErr error
 	for i := 0; i < attempts; i++ {
 		next, err := updateFn(append([]byte(nil), current...))
 		if err != nil {
 			return err
 		}
-		if err := db.UpdateCAS(bucket, key, current, next); err == nil {
+		if uerr := db.UpdateCAS(bucket, key, current, next); uerr == nil {
 			return nil
-		} else if !isCASConflict(err) {
-			return err
-		} else if i == attempts-1 {
-			return err
+		} else if !isCASConflict(uerr) {
+			return uerr
+		} else {
+			lastErr = uerr
 		}
-		if verr := db.View(func(tx *Tx) error {
-			current = current[:0]
-			if b := tx.Bucket(bucket); b != nil {
-				current = append(current, b.Get(key)...)
+		if i < attempts-1 {
+			if verr := db.View(func(tx *Tx) error {
+				current = current[:0]
+				if b := tx.Bucket(bucket); b != nil {
+					current = append(current, b.Get(key)...)
+				}
+				return nil
+			}); verr != nil {
+				return verr
 			}
-			return nil
-		}); verr != nil {
-			return verr
 		}
 	}
-	return berrors.ErrCASConflict
+	return lastErr
 }
 
 func isCASConflict(err error) bool {
