@@ -3,6 +3,7 @@ package gneiss
 import (
 	"bytes"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
@@ -208,5 +209,59 @@ func TestR3_BulkCompress10k(t *testing.T) {
 				t.Fatalf("%s: value mismatch for key %q", path, key)
 			}
 		}
+	}
+}
+
+// r3LargeValue returns a deterministic ~16KB mostly-incompressible value: a
+// single key/value this large forces a multi-page leaf allocation, which is
+// where the compressed write path must preserve the overflow count.
+func r3LargeValue() []byte {
+	source := rand.New(rand.NewSource(42))
+	value := make([]byte, 16*1024)
+	for i := range value {
+		value[i] = byte(source.Intn(256))
+	}
+	return value
+}
+
+// TestR3_MultiPageLeafRoundTrip is the R1-1/R3-1 regression test: a leaf
+// whose writeSize spans more than one page must keep its overflow count
+// through the compressed write path (frame and no-shrink fallback alike),
+// or reads size a single page and the data comes back truncated (or panics).
+func TestR3_MultiPageLeafRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "multipage.db")
+	db, err := Open(path, 0600, nil)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	want := r3LargeValue()
+	err = db.Update(func(tx *Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists([]byte("data"))
+		if err != nil {
+			return err
+		}
+		bucket.CompressLZ4 = true
+		return bucket.Put([]byte("bigkey"), want)
+	})
+	if err != nil {
+		t.Fatalf("put failed: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+	reopened, err := Open(path, 0o600, nil)
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer reopened.Close()
+	var got []byte
+	if err := reopened.View(func(tx *Tx) error {
+		got = bytes.Clone(tx.Bucket([]byte("data")).Get([]byte("bigkey")))
+		return nil
+	}); err != nil {
+		t.Fatalf("view failed: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("roundtrip mismatch: got %d bytes, want %d", len(got), len(want))
 	}
 }

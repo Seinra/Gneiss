@@ -198,6 +198,10 @@ func (n *node) write(p *common.Page) {
 	tmp.SetId(p.Id())
 	tmp.SetFlags(common.LeafPageFlag)
 	tmp.SetCount(uint16(len(n.inodes)))
+	// Preserve the allocation's overflow count: spill sized p for the final
+	// byte count (possibly multi-page) and decodeLeafPage sizes the read
+	// region from it. Dropping it here makes multi-page leaves unreadable.
+	tmp.SetOverflow(p.Overflow())
 	common.WriteInodeToPage(n.inodes, tmp)
 	final := rendered
 	if frame := compressFrame(rendered[headerSize:]); frame != nil {
