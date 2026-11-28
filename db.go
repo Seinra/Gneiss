@@ -113,6 +113,12 @@ type DB struct {
 	// Do not change concurrently with calls to Batch.
 	MaxBatchDelay time.Duration
 
+	// MaxReleaseBatch caps how many pending txids a single ReleasePendingPages
+	// call sweeps (R2 GC-A knob). Default value is copied from
+	// DefaultMaxReleaseBatch in Open. A positive value sets the cap;
+	// a negative value disables batching (legacy: release everything eligible).
+	MaxReleaseBatch int
+
 	// AllocSize is the amount of space allocated when the database
 	// needs to create new pages. This is done to amortize the cost
 	// of truncate() and fsync() when growing the data file.
@@ -219,6 +225,10 @@ func Open(path string, mode os.FileMode, options *Options) (db *DB, err error) {
 	db.MaxBatchSize = common.DefaultMaxBatchSize
 	db.MaxBatchDelay = common.DefaultMaxBatchDelay
 	db.AllocSize = common.DefaultAllocSize
+	db.MaxReleaseBatch = options.MaxReleaseBatch
+	if db.MaxReleaseBatch == 0 {
+		db.MaxReleaseBatch = fl.DefaultMaxReleaseBatch
+	}
 
 	if !options.NoStatistics {
 		db.stats = new(Stats)
@@ -340,6 +350,15 @@ func Open(path string, mode os.FileMode, options *Options) (db *DB, err error) {
 			_ = db.close()
 			lg.Errorf("failed to load freelist from db file (%s): %v", path, err)
 			return nil, err
+		}
+	}
+
+	// R2 GC-A: wire the reclaim batch knob into the loaded freelist.
+	// Read-only handles skip reclaim (no ReleasePendingPages on the read
+	// path), so a nil freelist simply keeps the default.
+	if db.freelist != nil {
+		if batcher, ok := db.freelist.(interface{ SetMaxReleaseBatch(int) }); ok {
+			batcher.SetMaxReleaseBatch(db.MaxReleaseBatch)
 		}
 	}
 
@@ -1865,6 +1884,11 @@ type Options struct {
 	// used memory can't be reclaimed. (UNIX only)
 	Mlock bool
 
+	// MaxReleaseBatch caps how many pending txids a single ReleasePendingPages
+	// call sweeps (R2 GC-A knob). 0 selects DefaultMaxReleaseBatch;
+	// a positive value sets it; a negative value disables batching.
+	MaxReleaseBatch int
+
 	// Logger is the logger used for gneiss.
 	Logger Logger
 
@@ -1879,8 +1903,8 @@ func (o *Options) String() string {
 		return "{}"
 	}
 
-	return fmt.Sprintf("{Timeout: %s, NoGrowSync: %t, NoFreelistSync: %t, PreLoadFreelist: %t, FreelistType: %s, ReadOnly: %t, MmapFlags: %x, InitialMmapSize: %d, PageSize: %d, MaxSize: %d, NoSync: %t, OpenFile: %p, Mlock: %t, Logger: %p, NoStatistics: %t}",
-		o.Timeout, o.NoGrowSync, o.NoFreelistSync, o.PreLoadFreelist, o.FreelistType, o.ReadOnly, o.MmapFlags, o.InitialMmapSize, o.PageSize, o.MaxSize, o.NoSync, o.OpenFile, o.Mlock, o.Logger, o.NoStatistics)
+	return fmt.Sprintf("{Timeout: %s, NoGrowSync: %t, NoFreelistSync: %t, PreLoadFreelist: %t, FreelistType: %s, ReadOnly: %t, MmapFlags: %x, InitialMmapSize: %d, PageSize: %d, MaxSize: %d, NoSync: %t, OpenFile: %p, Mlock: %t, MaxReleaseBatch: %d, Logger: %p, NoStatistics: %t}",
+		o.Timeout, o.NoGrowSync, o.NoFreelistSync, o.PreLoadFreelist, o.FreelistType, o.ReadOnly, o.MmapFlags, o.InitialMmapSize, o.PageSize, o.MaxSize, o.NoSync, o.OpenFile, o.Mlock, o.MaxReleaseBatch, o.Logger, o.NoStatistics)
 
 }
 

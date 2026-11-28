@@ -15,6 +15,17 @@ type txPending struct {
 	lastReleaseBegin common.Txid   // beginning txid of last matching releaseRange
 }
 
+// DefaultMaxReleaseBatch caps how many pending transaction ids a single
+// ReleasePendingPages call sweeps. It bounds the per-beginRWTx reclaim work
+// to a small constant (at most 64 pending-txid entries plus merging their
+// pages) so the writer hot path stays predictable even with a deep pending
+// backlog. 64 comfortably drains ordinary bursts — a handful of freeing write
+// txids between releases — in a single call, while larger backlogs drain over
+// subsequent calls; every beginRWTx triggers a release, so reclaim throughput
+// tracks the write rate. Pages left pending are always safe (just not yet
+// reusable), and the existing PendingPageN stat exposes reclaim pressure.
+const DefaultMaxReleaseBatch = 64
+
 // txFreelist tracks free and pending pages across transactions. The free pages
 // themselves are stored in a backend, the on-disk format is handled by a codec.
 type txFreelist struct {
@@ -25,18 +36,38 @@ type txFreelist struct {
 	allocs        map[common.Pgid]common.Txid // mapping of Txid that allocated a pgid.
 	cache         map[common.Pgid]struct{}    // fast lookup of all free and pending page ids.
 	pending       map[common.Txid]*txPending  // mapping of soon-to-be free page ids by tx.
+
+	// releaseCursor is the inclusive lower bound of the current reclaim sweep
+	// window: pending txids below it were covered by an earlier
+	// ReleasePendingPages call in this pass. It is runtime-only state like
+	// allocs/cache/readonlyTXIDs: never serialized by the codec, so it is not
+	// part of the on-disk format and a fresh pass starts from the oldest
+	// pending txid after a reopen (always safe). Reload/Read preserve it.
+	releaseCursor common.Txid
+	// maxReleaseBatch caps how many pending txids a single
+	// ReleasePendingPages call sweeps. Non-positive disables batching:
+	// everything eligible is released per call (legacy behavior).
+	maxReleaseBatch int
 }
 
 var _ Interface = (*txFreelist)(nil)
 
 func newTxFreelist(b backend) *txFreelist {
 	return &txFreelist{
-		backend: b,
-		codec:   pgidsCodec{},
-		pending: make(map[common.Txid]*txPending),
-		allocs:  make(map[common.Pgid]common.Txid),
-		cache:   make(map[common.Pgid]struct{}),
+		backend:         b,
+		codec:           pgidsCodec{},
+		pending:         make(map[common.Txid]*txPending),
+		allocs:          make(map[common.Pgid]common.Txid),
+		cache:           make(map[common.Pgid]struct{}),
+		maxReleaseBatch: DefaultMaxReleaseBatch,
 	}
+}
+
+// SetMaxReleaseBatch caps how many pending txids a single ReleasePendingPages
+// call sweeps (oldest first). A non-positive n disables batching: everything
+// eligible is released per call, exactly as before batching existed.
+func (t *txFreelist) SetMaxReleaseBatch(n int) {
+	t.maxReleaseBatch = n
 }
 
 // init replaces all free pages with the given ids and rebuilds the freed cache.
@@ -183,6 +214,13 @@ func (t *txFreelist) ReleasePendingPages() {
 	if len(t.readonlyTXIDs) > 0 {
 		minid = t.readonlyTXIDs[0]
 	}
+	if t.maxReleaseBatch > 0 && len(t.pending) > t.maxReleaseBatch {
+		t.releaseBatched(minid)
+		return
+	}
+	// The backlog fits in one batch: legacy full sweep, and a new pass
+	// starts here.
+	t.releaseCursor = 0
 	if minid > 0 {
 		t.release(minid - 1)
 	}
@@ -193,6 +231,70 @@ func (t *txFreelist) ReleasePendingPages() {
 	}
 	t.releaseRange(minid, common.Txid(math.MaxUint64))
 	// Any page both allocated and freed in an extent is safe to release.
+}
+
+// releaseBatched sweeps at most maxReleaseBatch pending txids — the oldest at
+// or after releaseCursor — and then advances the cursor past the batch. It
+// reuses the release/releaseRange eligibility rules windowed to that batch:
+// every windowed call releases a subset of what the legacy full sweep would
+// release in the same reader state, so the reader-visibility guarantee is
+// inherited unchanged. Anything outside the window stays pending (always safe,
+// just not yet reusable) and is revisited when the pass wraps around.
+func (t *txFreelist) releaseBatched(minid common.Txid) {
+	// Oldest-first batch at or after the cursor. When the cursor ran past
+	// every pending txid (leftovers drained or rolled back), wrap around and
+	// start a new pass from the oldest pending txid.
+	tids := make([]common.Txid, 0, len(t.pending))
+	for tid := range t.pending {
+		if tid >= t.releaseCursor {
+			tids = append(tids, tid)
+		}
+	}
+	if len(tids) == 0 {
+		t.releaseCursor = 0
+		for tid := range t.pending {
+			tids = append(tids, tid)
+		}
+	}
+	slices.Sort(tids)
+	if len(tids) > t.maxReleaseBatch {
+		tids = tids[:t.maxReleaseBatch]
+	}
+	begin, end := t.releaseCursor, tids[len(tids)-1]
+	// Head extent: whole txids older than every reader, capped at the batch
+	// ceiling. A smaller bound only defers newer txids to a later pass.
+	if minid > 0 {
+		t.release(min(minid-1, end))
+	}
+	// Unused txid extents, intersected with the sweep window.
+	for _, tid := range t.readonlyTXIDs {
+		t.releaseWindowed(minid, tid-1, begin, end)
+		minid = tid + 1
+	}
+	t.releaseWindowed(minid, common.Txid(math.MaxUint64), begin, end)
+	// Any page both allocated and freed in an extent is safe to release.
+	if end == common.Txid(math.MaxUint64) {
+		t.releaseCursor = 0
+	} else {
+		t.releaseCursor = end + 1
+	}
+}
+
+// releaseWindowed applies releaseRange to the intersection of [lo,hi] with
+// the sweep window [winBegin,winEnd]. Empty intersections are skipped:
+// releaseRange already treats begin>end as a no-op, so skipping the call
+// only avoids a useless full-map scan.
+func (t *txFreelist) releaseWindowed(lo, hi, winBegin, winEnd common.Txid) {
+	if lo < winBegin {
+		lo = winBegin
+	}
+	if hi > winEnd {
+		hi = winEnd
+	}
+	if lo > hi {
+		return
+	}
+	t.releaseRange(lo, hi)
 }
 
 // release moves all page ids for a transaction id (or older) to the freelist.
