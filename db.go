@@ -516,33 +516,49 @@ func (db *DB) walPath() string {
 	return db.path + walFileSuffix
 }
 
-// walPathLocks serializes the WAL lifecycle (recover → open → close →
-// remove) across same-process handles of one database file. Cross-process
-// opens are already serialized by flock; same-process concurrent opens are
-// not, and the sidecar file has no kernel lock of its own (Windows fails
-// the second open/remove outright). Entries are never removed: distinct
-// database paths per process are bounded.
-var walPathLocksMu sync.Mutex
-var walPathLocks = make(map[string]*sync.Mutex)
+// walPathState serializes the WAL lifecycle (recover → open → close →
+// remove) across same-process handles of one database file and counts how
+// many live write-mode handles share the sidecar. Cross-process opens are
+// already serialized by flock; same-process concurrent opens are not, and
+// the sidecar file has no kernel lock of its own (Windows fails an
+// open/remove on a file another handle still uses). The sidecar is removed
+// only when the last same-process handle closes cleanly: Open increments
+// after a successful sidecar open, Close decrements once per handle that
+// incremented, a failed Open never increments, and an idempotent second
+// Close (guarded by opened) never decrements. Lock order is always
+// database locks → state mutex (see close), never the reverse. Entries are
+// never removed: distinct database paths per process are bounded.
+type walPathState struct {
+	mutex     sync.Mutex
+	openCount int
+}
 
-func lockWALPath(path string) func() {
+var walPathLocksMu sync.Mutex
+var walPathLocks = make(map[string]*walPathState)
+
+func walPathStateFor(path string) *walPathState {
 	walPathLocksMu.Lock()
-	mu, ok := walPathLocks[path]
+	defer walPathLocksMu.Unlock()
+	state, ok := walPathLocks[path]
 	if !ok {
-		mu = &sync.Mutex{}
-		walPathLocks[path] = mu
+		state = &walPathState{}
+		walPathLocks[path] = state
 	}
-	walPathLocksMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+	return state
 }
 
 // openWAL replays WAL-committed transactions newer than the durable meta
-// and opens the append handle. Lock order is always database locks → path
-// lock (see close), never the reverse, so this must not run under db locks.
+// and opens the append handle, registering this handle in the per-path
+// refcount. The increment happens inside the same state-mutex critical
+// section as recover+open, so a concurrent Close cannot observe a zero
+// count and remove the sidecar mid-open. A failed open returns before the
+// increment, so cleanup via close() has nothing to release. Lock order is
+// always database locks → path state (see close), never the reverse, so
+// this must not run under db locks.
 func (db *DB) openWAL() error {
-	unlock := lockWALPath(db.path)
-	defer unlock()
+	state := walPathStateFor(db.path)
+	state.mutex.Lock()
+	defer state.mutex.Unlock()
 	if err := db.recoverWAL(); err != nil {
 		return err
 	}
@@ -553,6 +569,7 @@ func (db *DB) openWAL() error {
 	}
 	db.wal = writer
 	db.wal.MarkSafeUpTo(uint64(db.meta().Txid()))
+	state.openCount++
 	return nil
 }
 
@@ -947,32 +964,8 @@ func (db *DB) close() error {
 		db.file = nil
 	}
 
-	// Close the WAL sidecar. A clean close of a fully opened handle means
-	// every committed WAL record is durable in a meta page, so the sidecar
-	// is redundant: remove it so a later offline surgery or reopen never
-	// replays stale commits. Crash residue (no clean close) keeps the WAL
-	// for replay on next open. Critically, a *failed* open (recover, replay
-	// or sidecar-open error with wal==nil) or any close error must keep the
-	// file: it may hold the only durable copy of pending commits.
-	// Read-only handles never replay, so their WAL (if any) stays put.
-	// The per-path lock serializes against concurrent same-process opens.
-	walPath := db.path
-	hadWAL := db.wal != nil
-	if hadWAL || !db.readOnly {
-		unlockWAL := lockWALPath(walPath)
-		if db.wal != nil {
-			if err := db.wal.Close(); err != nil {
-				errs = append(errs, fmt.Errorf("wal close: %w", err))
-			}
-			db.wal = nil
-		}
-		if !db.readOnly && hadWAL && len(errs) == 0 {
-			if err := os.Remove(db.walPath()); err != nil && !os.IsNotExist(err) {
-				errs = append(errs, fmt.Errorf("wal remove: %w", err))
-			}
-		}
-		unlockWAL()
-	}
+	// Close the WAL sidecar; see closeWAL for the removal contract.
+	errs = db.closeWAL(db.path, db.wal != nil, errs)
 
 	db.path = ""
 
@@ -980,6 +973,49 @@ func (db *DB) close() error {
 		return errs[0]
 	}
 	return nil
+}
+
+// closeWAL closes this handle's WAL writer and removes the sidecar only
+// when the last same-process write handle closes cleanly. A clean close
+// of a fully opened handle means every committed WAL record is durable in
+// a meta page, so the sidecar is redundant: remove it so a later offline
+// surgery or reopen never replays stale commits. Crash residue (no clean
+// close) keeps the WAL for replay on next open. A *failed* open (recover,
+// replay or sidecar-open error with wal==nil) or any close error must keep
+// the file: it may hold the only durable copy of pending commits.
+// Read-only handles never replay, so their WAL (if any) stays put.
+// Concurrent same-process Opens each hold one refcount, so an early closer
+// must leave the file for the handles still using it: on Unix an
+// unlink-while-open is invisible, on Windows the remove fails outright
+// while another handle uses the file. hadWAL reports whether this handle
+// registered in the refcount (exactly the handles openWAL incremented);
+// a failed open passes false and releases nothing, and the opened guard in
+// close keeps a second Close from decrementing twice.
+func (db *DB) closeWAL(walPath string, hadWAL bool, errs []error) []error {
+	if !hadWAL && db.readOnly {
+		return errs
+	}
+	state := walPathStateFor(walPath)
+	state.mutex.Lock()
+	defer state.mutex.Unlock()
+	if db.wal != nil {
+		if err := db.wal.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("wal close: %w", err))
+		}
+		db.wal = nil
+	}
+	if hadWAL {
+		state.openCount--
+		if state.openCount < 0 {
+			state.openCount = 0
+		}
+	}
+	if !db.readOnly && hadWAL && len(errs) == 0 && state.openCount == 0 {
+		if err := os.Remove(db.walPath()); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, fmt.Errorf("wal remove: %w", err))
+		}
+	}
+	return errs
 }
 
 // Begin starts a new transaction.
