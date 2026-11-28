@@ -90,3 +90,9 @@ var (
 	// of its descendants.
 	ErrCyclicBucketMove = errors.New("the target bucket is the same as or a descendant of the bucket being moved")
 )
+
+// ErrCASConflict is returned when a compare-and-swap write finds an
+// unexpected current value. The transaction is rolled back and the stored
+// value is left intact; the caller decides (merge, retry, rekey). It is
+// retryable and propagates through Batch to the caller (see cas.go).
+var ErrCASConflict = errors.New("cas conflict: current value does not match expected")
