@@ -1618,10 +1618,10 @@ func TestDBUnmap(t *testing.T) {
 
 	require.NoError(t, db.DB.Close())
 
-	// Ignore the following error:
-	// Error: copylocks: call of reflect.ValueOf copies lock value: github.com/Seinra/gneiss.DB contains sync.Once contains sync.Mutex (govet)
-	//nolint:govet
-	v := reflect.ValueOf(*db.DB)
+	// ValueOf the pointer and Elem into the struct: an addressable
+	// reflection view of the real DB, with no struct copy (vet copylocks
+	// clean on every platform).
+	v := reflect.ValueOf(db.DB).Elem()
 	dataref := v.FieldByName("dataref")
 	data := v.FieldByName("data")
 	datasz := v.FieldByName("datasz")
