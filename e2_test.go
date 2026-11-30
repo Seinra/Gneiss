@@ -227,6 +227,22 @@ func TestE2VacuumInPlaceContext(t *testing.T) {
 			t.Fatalf("vacuum ctx nil progress: %v", err)
 		}
 	})
+	t.Run("cancel-during-copy-completes-without-tear", func(t *testing.T) {
+		db := openE2TestDB(t)
+		if err := db.Update(func(tx *Tx) error {
+			return tx.Bucket([]byte("e2data")).Put([]byte("k"), []byte("v"))
+		}); err != nil {
+			t.Fatalf("put: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		err := db.VacuumInPlaceContext(ctx, false, func(done, total uint64) { cancel() })
+		if err != nil {
+			t.Fatalf("vacuum with mid-copy cancel: %v", err)
+		}
+		if got := e2Get(t, db, "k"); !bytes.Equal(got, []byte("v")) {
+			t.Fatalf("k = %q, want %q", got, "v")
+		}
+	})
 }
 
 func collectAll(bucket *Bucket) []KV {

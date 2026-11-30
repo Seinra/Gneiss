@@ -159,8 +159,9 @@ func (db *DB) BatchContext(ctx context.Context, fn func(*Tx) error) error {
 // su path se reporta en el error (igual que VacuumInPlace).
 //
 // LÍMITE: no desbloquea una espera ya bloqueada en el rwlock — si otro
-// escritor lo retiene, esta llamada espera sin interrupción. Solo el
-// chequeo previo al lock y el loop de copia son cancelables.
+// escritor lo retiene, esta llamada espera sin interrupción. La copia
+// posterior al munmap no es abortable: un ctx cancelado a mitad de copia
+// completa el copiado para no dejar la DB torn (cancel-safe).
 func (db *DB) VacuumInPlaceContext(ctx context.Context, allowOpenReaders bool, progress func(done, total uint64)) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -233,12 +234,17 @@ func (db *DB) VacuumInPlaceContext(ctx context.Context, allowOpenReaders bool, p
 	return nil
 }
 
-// e2ReplaceFileWith espeja replaceFileWith (vacuum.go) con ctx + progreso
-// en el loop de copia. El llamador debe retener los locks de escritor y
-// meta con ventana de lectores vacía, igual que el original.
+// e2ReplaceFileWith espeja replaceFileWith (vacuum.go) con progreso en el
+// loop de copia. Cancel-safe: ctx solo se honra antes de bajar el mapping;
+// una vez iniciado el copiado se completa aunque ctx se cancele, para no
+// dejar el archivo vivo a medio sobrescribir (torn). El llamador debe
+// retener los locks de escritor y meta con ventana de lectores vacía.
 func (db *DB) e2ReplaceFileWith(ctx context.Context, tmpPath string, progress func(done, total uint64)) error {
 	size, err := vacuumImageSize(tmpPath)
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := db.munmap(); err != nil {
@@ -260,10 +266,12 @@ func (db *DB) e2ReplaceFileWith(ctx context.Context, tmpPath string, progress fu
 	return nil
 }
 
-// e2CopyImageBytes espeja copyImageBytes (vacuum.go) chequeando ctx por
-// chunk y reportando progress(done, total) tras cada chunk. En aborto con
-// el mapping abajo conserva el tmp (removeTmp=false en el llamador) y el
-// error cita su path para recuperación, igual que el original.
+// e2CopyImageBytes espeja copyImageBytes (vacuum.go) reportando
+// progress(done, total) tras cada chunk. Cancel-safe: ctx solo aborta
+// antes del primer byte (off==0); tras iniciar la sobrescritura se
+// ignora para no dejar imagen torn. En error con el mapping abajo
+// conserva el tmp (removeTmp=false en el llamador) y el error cita su
+// path para recuperación, igual que el original.
 func (db *DB) e2CopyImageBytes(ctx context.Context, tmpPath string, size int64, progress func(done, total uint64)) error {
 	tmpFile, err := os.Open(tmpPath)
 	if err != nil {
@@ -275,8 +283,10 @@ func (db *DB) e2CopyImageBytes(ctx context.Context, tmpPath string, size int64, 
 	buf := make([]byte, chunk)
 	var off int64
 	for off < size {
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("vacuum: copy aborted at offset %d, backup at %s: %w", off, tmpPath, err)
+		if off == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
 		n, rerr := tmpFile.ReadAt(buf[:min(int64(len(buf)), size-off)], off)
 		if n > 0 {
