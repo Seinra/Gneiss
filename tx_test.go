@@ -1016,7 +1016,7 @@ func TestTxStats_Sub(t *testing.T) {
 // TestTx_TruncateBeforeWrite ensures the file is truncated ahead whether we sync freelist or not.
 func TestTx_TruncateBeforeWrite(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		return
+		t.Skip("skipped on Windows: Windows refuses to shrink a file with an open mapping, so the truncate-ahead invariant is Unix-only")
 	}
 	for _, isSyncFreelist := range []bool{false, true} {
 		t.Run(fmt.Sprintf("isSyncFreelist:%v", isSyncFreelist), func(t *testing.T) {

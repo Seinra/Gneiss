@@ -306,7 +306,10 @@ func runWorkers(t *testing.T,
 	t.Logf("Keep all workers running for about %s.", testDuration)
 	select {
 	case <-time.After(testDuration):
-	case <-errCh:
+	case err := <-errCh:
+		// A worker failed early: stop the run. The error surfaces
+		// through g.Wait() below, so it is intentionally discarded here.
+		_ = err
 	}
 
 	close(stopCh)

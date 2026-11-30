@@ -175,7 +175,7 @@ func TestVacuumInPlaceMatrix(t *testing.T) {
 			if tc.openReader {
 				r, err = db.Begin(false)
 				require.NoError(t, err)
-				defer r.Rollback()
+				defer func() { _ = r.Rollback() }()
 			}
 
 			err = db.VacuumInPlace(tc.allowOpenReaders)
