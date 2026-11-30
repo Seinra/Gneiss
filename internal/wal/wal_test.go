@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -373,5 +374,259 @@ func TestWriter_Truncate(t *testing.T) {
 	}
 	if len(records) != 1 || records[0].TransactionID != 53 {
 		t.Fatalf("want only record 53 after truncate, got %+v", records)
+	}
+}
+
+func TestWriter_Truncate_TmpFailureKeepsOriginal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "truncate-tmpfail.wal")
+	writer, err := OpenWriter(path, walUnitPageSize, true, nil)
+	if err != nil {
+		t.Fatalf("OpenWriter failed: %v", err)
+	}
+	for _, transactionID := range []uint64{61, 62, 63} {
+		pages := []PageEntry{{Pgid: transactionID, Overflow: 0, Bytes: fillBytes(walUnitPageSize, byte(transactionID))}}
+		if err := writer.Append(transactionID, pages); err != nil {
+			t.Fatalf("Append failed: %v", err)
+		}
+		if err := writer.Commit(transactionID, fillBytes(walUnitPageSize, byte(transactionID))); err != nil {
+			t.Fatalf("Commit failed: %v", err)
+		}
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read before failed: %v", err)
+	}
+
+	// Force the tmp-file step to fail: a non-empty directory at the tmp
+	// path survives the best-effort stale cleanup (os.Remove cannot drop
+	// a non-empty directory) and refuses the tmp open.
+	tmpPath := path + ".tmp"
+	if err := os.Mkdir(tmpPath, 0o755); err != nil {
+		t.Fatalf("mkdir tmp dir failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpPath, "sentinel"), []byte("stale"), 0o600); err != nil {
+		t.Fatalf("seed sentinel failed: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpPath) })
+
+	if err := writer.Truncate(62); err == nil {
+		t.Fatalf("Truncate with blocked tmp path: got nil error, want failure")
+	} else if !strings.Contains(err.Error(), tmpPath) {
+		t.Fatalf("Truncate error %v does not cite tmp path %s", err, tmpPath)
+	}
+
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read after failed: %v", err)
+	}
+	if !bytes.Equal(after, before) {
+		t.Fatalf("original WAL changed after failed truncate: %d bytes before, %d after", len(before), len(after))
+	}
+	records, err := ReadCommitted(path, walUnitPageSize)
+	if err != nil {
+		t.Fatalf("ReadCommitted failed: %v", err)
+	}
+	if len(records) != 3 {
+		t.Fatalf("want 3 intact records after failed truncate, got %d", len(records))
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+}
+
+func TestWriter_Truncate_HappyPathRebuiltAndAppend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "truncate-happy.wal")
+	writer, err := OpenWriter(path, walUnitPageSize, true, nil)
+	if err != nil {
+		t.Fatalf("OpenWriter failed: %v", err)
+	}
+	metas := make(map[uint64][]byte)
+	for _, transactionID := range []uint64{71, 72, 73} {
+		pages := []PageEntry{{Pgid: transactionID, Overflow: 0, Bytes: fillBytes(walUnitPageSize, byte(transactionID))}}
+		metas[transactionID] = fillBytes(walUnitPageSize, byte(transactionID))
+		if err := writer.Append(transactionID, pages); err != nil {
+			t.Fatalf("Append failed: %v", err)
+		}
+		if err := writer.Commit(transactionID, metas[transactionID]); err != nil {
+			t.Fatalf("Commit failed: %v", err)
+		}
+	}
+
+	if err := writer.Truncate(72); err != nil {
+		t.Fatalf("Truncate failed: %v", err)
+	}
+
+	// The result must be byte-identical to the rebuilt log the old
+	// in-place rewrite produced: only the kept records, re-encoded.
+	var want []byte
+	keptPages := []PageEntry{{Pgid: 73, Overflow: 0, Bytes: fillBytes(walUnitPageSize, byte(73))}}
+	want = appendFrame(want, 73, keptPages)
+	want = appendCommit(want, 73, metas[73])
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read after truncate failed: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("truncated WAL differs: got %d bytes, want %d", len(got), len(want))
+	}
+
+	// The writer must stay usable: append after truncate, replay in order.
+	freshPages := []PageEntry{{Pgid: 74, Overflow: 0, Bytes: fillBytes(walUnitPageSize, byte(74))}}
+	freshMeta := fillBytes(walUnitPageSize, byte(74))
+	if err := writer.Append(74, freshPages); err != nil {
+		t.Fatalf("Append after truncate failed: %v", err)
+	}
+	if err := writer.Commit(74, freshMeta); err != nil {
+		t.Fatalf("Commit after truncate failed: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	records, err := ReadCommitted(path, walUnitPageSize)
+	if err != nil {
+		t.Fatalf("ReadCommitted failed: %v", err)
+	}
+	if len(records) != 2 || records[0].TransactionID != 73 || records[1].TransactionID != 74 {
+		t.Fatalf("want records [73 74] in order, got %+v", records)
+	}
+	if !bytes.Equal(records[1].Meta, freshMeta) {
+		t.Fatalf("record 74 meta mismatch")
+	}
+}
+
+func TestWriter_Truncate_NoOpKeepsBytes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "truncate-noop.wal")
+	writer, err := OpenWriter(path, walUnitPageSize, true, nil)
+	if err != nil {
+		t.Fatalf("OpenWriter failed: %v", err)
+	}
+	for _, transactionID := range []uint64{81, 82} {
+		pages := []PageEntry{{Pgid: transactionID, Overflow: 0, Bytes: fillBytes(walUnitPageSize, byte(transactionID))}}
+		if err := writer.Append(transactionID, pages); err != nil {
+			t.Fatalf("Append failed: %v", err)
+		}
+		if err := writer.Commit(transactionID, fillBytes(walUnitPageSize, byte(transactionID))); err != nil {
+			t.Fatalf("Commit failed: %v", err)
+		}
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read before failed: %v", err)
+	}
+
+	// Frozen no-op: nothing to drop when upTo sits below every record
+	// (kept == records), so the file must stay byte-identical.
+	if err := writer.Truncate(80); err != nil {
+		t.Fatalf("no-op Truncate failed: %v", err)
+	}
+
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read after failed: %v", err)
+	}
+	if !bytes.Equal(after, before) {
+		t.Fatalf("no-op truncate changed the WAL: %d bytes before, %d after", len(before), len(after))
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+}
+
+func TestWriter_Truncate_StaleTmpCleaned(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "truncate-stale.wal")
+	writer, err := OpenWriter(path, walUnitPageSize, true, nil)
+	if err != nil {
+		t.Fatalf("OpenWriter failed: %v", err)
+	}
+	for _, transactionID := range []uint64{91, 92} {
+		pages := []PageEntry{{Pgid: transactionID, Overflow: 0, Bytes: fillBytes(walUnitPageSize, byte(transactionID))}}
+		if err := writer.Append(transactionID, pages); err != nil {
+			t.Fatalf("Append failed: %v", err)
+		}
+		if err := writer.Commit(transactionID, fillBytes(walUnitPageSize, byte(transactionID))); err != nil {
+			t.Fatalf("Commit failed: %v", err)
+		}
+	}
+
+	// A stale tmp file from an interrupted truncate must not block the
+	// next truncate: entry cleanup removes it and the run succeeds.
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte("stale-garbage"), 0o600); err != nil {
+		t.Fatalf("seed stale tmp failed: %v", err)
+	}
+	if err := writer.Truncate(91); err != nil {
+		t.Fatalf("Truncate with stale tmp failed: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	records, err := ReadCommitted(path, walUnitPageSize)
+	if err != nil {
+		t.Fatalf("ReadCommitted failed: %v", err)
+	}
+	if len(records) != 1 || records[0].TransactionID != 92 {
+		t.Fatalf("want only record 92 after truncate, got %+v", records)
+	}
+	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
+		t.Fatalf("stale tmp path still present after truncate: %v", err)
+	}
+}
+
+func TestWriter_Truncate_DropAllEmpties(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "truncate-dropall.wal")
+	writer, err := OpenWriter(path, walUnitPageSize, true, nil)
+	if err != nil {
+		t.Fatalf("OpenWriter failed: %v", err)
+	}
+	for _, transactionID := range []uint64{81, 82} {
+		pages := []PageEntry{{Pgid: transactionID, Overflow: 0, Bytes: fillBytes(walUnitPageSize, byte(transactionID))}}
+		if err := writer.Append(transactionID, pages); err != nil {
+			t.Fatalf("Append failed: %v", err)
+		}
+		if err := writer.Commit(transactionID, fillBytes(walUnitPageSize, byte(transactionID))); err != nil {
+			t.Fatalf("Commit failed: %v", err)
+		}
+	}
+
+	// upTo >= maxTxid drops every record (the vacuum reset path): the
+	// result is an empty file that replays to zero records.
+	if err := writer.Truncate(82); err != nil {
+		t.Fatalf("drop-all Truncate failed: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read after truncate failed: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("drop-all truncate left %d bytes, want empty file", len(got))
+	}
+	records, err := ReadCommitted(path, walUnitPageSize)
+	if err != nil {
+		t.Fatalf("ReadCommitted failed: %v", err)
+	}
+	if len(records) != 0 {
+		t.Fatalf("want 0 records after drop-all, got %d", len(records))
+	}
+
+	// The writer must stay usable after a drop-all.
+	freshPages := []PageEntry{{Pgid: 83, Overflow: 0, Bytes: fillBytes(walUnitPageSize, byte(83))}}
+	freshMeta := fillBytes(walUnitPageSize, byte(83))
+	if err := writer.Append(83, freshPages); err != nil {
+		t.Fatalf("Append after drop-all failed: %v", err)
+	}
+	if err := writer.Commit(83, freshMeta); err != nil {
+		t.Fatalf("Commit after drop-all failed: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	records, err = ReadCommitted(path, walUnitPageSize)
+	if err != nil {
+		t.Fatalf("ReadCommitted failed: %v", err)
+	}
+	if len(records) != 1 || records[0].TransactionID != 83 {
+		t.Fatalf("want only record 83 after drop-all + append, got %+v", records)
 	}
 }
