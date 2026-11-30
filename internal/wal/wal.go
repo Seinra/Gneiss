@@ -28,6 +28,8 @@ import (
 	"hash/fnv"
 	"math"
 	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 )
@@ -444,9 +446,21 @@ func (writer *Writer) SafeUpTo() uint64 {
 // Truncate drops every committed record with transactionID <= upTo and keeps
 // the rest. It is explicit and runs outside the hot commit path. Rewriting a
 // corrupt WAL is refused: fix or remove the file instead.
+//
+// The rewrite is atomic: the kept records are written to a tmp sidecar file
+// (fsynced, then closed) while the original stays untouched, and only then
+// does an atomic rename replace the original. A crash before the rename
+// leaves the original intact; a crash after it leaves the fully fsynced
+// replacement in place. The result file is byte-identical to the in-place
+// rewrite it replaces.
 func (writer *Writer) Truncate(upTo uint64) error {
 	writer.mutex.Lock()
 	defer writer.mutex.Unlock()
+	tmpPath := writer.path + ".tmp"
+	// Best-effort cleanup of a stale tmp file from an interrupted
+	// truncate. The error is ignored on purpose: a missing file is the
+	// common case, and a surviving tmp surfaces at the tmp open below.
+	_ = os.Remove(tmpPath)
 	data, err := os.ReadFile(writer.path)
 	if err != nil {
 		return fmt.Errorf("wal: truncate read failed: %w", err)
@@ -464,17 +478,49 @@ func (writer *Writer) Truncate(upTo uint64) error {
 	if len(kept) == len(records) {
 		return nil
 	}
-	if err := writer.file.Close(); err != nil {
-		return fmt.Errorf("wal: truncate close failed: %w", err)
-	}
 	var rebuilt []byte
 	for _, record := range kept {
 		rebuilt = appendFrame(rebuilt, record.TransactionID, record.Pages)
 		rebuilt = appendCommit(rebuilt, record.TransactionID, record.Meta)
 	}
-	if err := os.WriteFile(writer.path, rebuilt, 0o600); err != nil {
-		return fmt.Errorf("wal: truncate rewrite failed: %w", err)
+	// The original is never touched until the rename below: every fallible
+	// step before it fails with the WAL exactly as it was.
+	tmpFile, err := writer.openFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("wal: truncate tmp open %s failed: %w", tmpPath, err)
 	}
+	if _, err := tmpFile.Write(rebuilt); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("wal: truncate tmp write %s failed: %w", tmpPath, err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("wal: truncate tmp sync %s failed: %w", tmpPath, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("wal: truncate tmp close %s failed: %w", tmpPath, err)
+	}
+	if err := writer.file.Close(); err != nil {
+		return fmt.Errorf("wal: truncate close failed: %w", err)
+	}
+	if err := os.Rename(tmpPath, writer.path); err != nil {
+		// The rename never touched the original: reopen it untouched and
+		// cite the tmp path so the stale file can be inspected.
+		file, reopenErr := writer.openFile(writer.path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+		if reopenErr != nil {
+			writer.file = nil
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf("wal: truncate rename %s failed and reopen %s failed: %v: %w", tmpPath, writer.path, err, reopenErr)
+		}
+		writer.file = file
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("wal: truncate rename %s failed: %w", tmpPath, err)
+	}
+	// Persist the rename itself; best-effort (see syncDir).
+	_ = syncDir(filepath.Dir(writer.path))
 	file, err := writer.openFile(writer.path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
 		writer.file = nil
@@ -487,6 +533,26 @@ func (writer *Writer) Truncate(upTo uint64) error {
 		}
 	}
 	return nil
+}
+
+// syncDir fsyncs a directory so a freshly renamed file inside it survives
+// a crash. Best-effort by design: on Windows it returns nil (NTFS journals
+// metadata updates, so no directory fsync is needed); on POSIX it opens
+// the directory and syncs it, and the caller ignores any error.
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := dirFile.Sync()
+	closeErr := dirFile.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 // Close closes the WAL file. Committed records were already fsynced.
