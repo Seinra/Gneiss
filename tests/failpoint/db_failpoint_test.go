@@ -8,13 +8,13 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	gofail "go.etcd.io/gofail/runtime"
 
 	gneiss "github.com/Seinra/gneiss"
 	"github.com/Seinra/gneiss/errors"
 	"github.com/Seinra/gneiss/internal/btesting"
 	"github.com/Seinra/gneiss/internal/common"
 	"github.com/Seinra/gneiss/internal/guts_cli"
-	gofail "go.etcd.io/gofail/runtime"
 )
 
 func TestFailpoint_MapFail(t *testing.T) {

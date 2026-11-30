@@ -5,8 +5,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Seinra/gneiss/internal/common"
 	"github.com/stretchr/testify/require"
+
+	"github.com/Seinra/gneiss/internal/common"
 )
 
 // TestLoadFreelistRejectsInvalidEntries is a regression test for

@@ -1,7 +1,7 @@
 BRANCH=`git rev-parse --abbrev-ref HEAD`
 COMMIT=`git rev-parse --short HEAD`
 GOLDFLAGS="-X github.com/Seinra/gneiss/version.Branch=$(BRANCH) -X github.com/Seinra/gneiss/version.Commit=$(COMMIT)"
-GOFILES = $(shell find . -name \*.go)
+GOFILES=$(shell find . -name \*.go)
 REPOSITORY_ROOT := $(shell git rev-parse --show-toplevel)
 GOTOOLCHAIN ?= go$(shell cat $(REPOSITORY_ROOT)/.go-version)
 
@@ -14,7 +14,7 @@ TESTFLAGS_CPU=
 ifdef CPU
 	TESTFLAGS_CPU=-cpu=$(CPU)
 endif
-TESTFLAGS = $(TESTFLAGS_RACE) $(TESTFLAGS_CPU) $(EXTRA_TESTFLAGS)
+TESTFLAGS=$(TESTFLAGS_RACE) $(TESTFLAGS_CPU) $(EXTRA_TESTFLAGS)
 
 TESTFLAGS_TIMEOUT=30m
 ifdef TIMEOUT
@@ -87,6 +87,18 @@ test-failpoint:
 
 	@echo "[failpoint] array freelist test"
 	BBOLT_VERIFY=all TEST_FREELIST_TYPE=array go test -v ${TESTFLAGS} -timeout 30m ./tests/failpoint
+
+.PHONY: test-race
+# Full suite with the race detector explicitly enabled (opt-in upstream,
+# here as a one-word target).
+test-race:
+	ENABLE_RACE=1 $(MAKE) test
+
+.PHONY: test-retry
+# Re-runs the full suite twice: a green run under -count=2 also exercises
+# cold-test-cache behavior and once-flaky ordering.
+test-retry:
+	EXTRA_TESTFLAGS=-count=2 $(MAKE) test
 
 .PHONY: test-robustness # Running robustness tests requires root permission for now
 # TODO: Remove sudo once we fully migrate to the prow infrastructure

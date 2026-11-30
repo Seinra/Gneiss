@@ -6,8 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Seinra/gneiss/internal/common"
 	"github.com/stretchr/testify/require"
+
+	"github.com/Seinra/gneiss/internal/common"
 )
 
 // TestTxPageBoundsCheck is a regression test for
@@ -57,7 +58,7 @@ func TestTxPageBoundsCheck(t *testing.T) {
 		db, _ := openCopy(t, "bbolt_db.go_1055.db")
 		tx, err := db.Begin(false)
 		require.NoError(t, err)
-		defer tx.Rollback()
+		defer func() { _ = tx.Rollback() }()
 		mustPanicAboveHighWaterMark(t, 137438953473, 4, func() {
 			_ = tx.ForEach(func(name []byte, b *Bucket) error {
 				c := b.Cursor()
@@ -72,31 +73,41 @@ func TestTxPageBoundsCheck(t *testing.T) {
 		db, _ := openCopy(t, "bbolt_node.go_363.db")
 		tx, err := db.Begin(true)
 		require.NoError(t, err)
-		defer tx.Rollback()
+		defer func() { _ = tx.Rollback() }()
 		// Guard order: the inline-bucket Verify assertion (bbf2a10,
 		// active under BBOLT_VERIFY=all|assert as in CI) fires before
 		// the Tx.page high-water guard, since node() validates the
 		// inline root id before dereferencing any page. In production
 		// (verifications off) the same input dies in Tx.page with
-		// "pgid (268435456) above high water mark (6)". Either way
-		// the corruption is rejected loudly, never silently adopted.
-		require.PanicsWithValue(t,
-			"assertion failed: The page ID (268435456) isn't 0 for an inline bucket",
-			func() {
-				b := tx.Bucket([]byte("auth"))
-				require.NotNil(t, b)
-				require.NoError(t, b.Put([]byte("repro"), []byte("v")))
-				// The panic surfaces during Commit, when the spill frees the
-				// page the inline bucket's bogus id points at.
-				require.NoError(t, tx.Commit())
-			})
+		// "pgid (268435456) above high water mark (6)". Both branches
+		// are pinned so the subtest passes under either environment and
+		// a silent adoption still fails it loudly.
+		putRepro := func() {
+			b := tx.Bucket([]byte("auth"))
+			require.NotNil(t, b)
+			require.NoError(t, b.Put([]byte("repro"), []byte("v")))
+			// The panic surfaces during Commit, when the spill frees the
+			// page the inline bucket's bogus id points at.
+			require.NoError(t, tx.Commit())
+		}
+		verifyActive := common.IsVerificationEnabled(common.ENV_VERIFY_VALUE_ALL) ||
+			common.IsVerificationEnabled(common.ENV_VERIFY_VALUE_ASSERT)
+		if verifyActive {
+			require.PanicsWithValue(t,
+				"assertion failed: The page ID (268435456) isn't 0 for an inline bucket",
+				putRepro)
+		} else {
+			require.PanicsWithValue(t,
+				"pgid (268435456) above high water mark (6)",
+				putRepro)
+		}
 	})
 
 	t.Run("BoundaryIdsOnFreshDB", func(t *testing.T) {
 		db := openFresh(t)
 		tx, err := db.Begin(false)
 		require.NoError(t, err)
-		defer tx.Rollback()
+		defer func() { _ = tx.Rollback() }()
 		hwm := uint64(tx.meta.Pgid())
 		require.Greater(t, hwm, uint64(0))
 		t.Logf("high-water mark on a fresh DB: %d", hwm)
@@ -114,7 +125,7 @@ func TestTxPageBoundsCheck(t *testing.T) {
 		db := openFresh(t)
 		tx, err := db.Begin(true)
 		require.NoError(t, err)
-		defer tx.Rollback()
+		defer func() { _ = tx.Rollback() }()
 		hwmBefore := tx.meta.Pgid()
 		p, err := tx.allocate(1)
 		require.NoError(t, err)

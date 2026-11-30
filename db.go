@@ -17,7 +17,11 @@ import (
 	"github.com/Seinra/gneiss/internal/wal"
 )
 
-// The time elapsed between consecutive file locking attempts.
+// The time elapsed between consecutive file locking attempts. 50ms is
+// the upstream cadence for the flock retry loops on every flock backend
+// (unix/android/aix/solaris/windows): short enough to open promptly once
+// the holder releases, long enough not to burn the core on a hot
+// EWOULDBLOCK loop. Keep it shared so retry behavior stays uniform.
 const flockRetryTimeout = 50 * time.Millisecond
 
 // FreelistType is the type of the freelist backend

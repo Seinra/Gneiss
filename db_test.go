@@ -981,15 +981,17 @@ func testDB_Close_PendingTx(t *testing.T, writable bool) {
 	<-startCh
 
 	if writable {
-		// Ensure database hasn't closed while the write tx is open.
-		time.Sleep(100 * time.Millisecond)
+		// Close must block while the write tx is open: a single
+		// deadline select fails fast if the close completes early and
+		// otherwise gives the goroutine a bounded grace window (no
+		// unconditional sleep). Same window as the old 100ms sleep.
 		select {
 		case err := <-done:
 			if err != nil {
 				t.Errorf("error from inside goroutine: %v", err)
 			}
 			t.Fatal("database closed too early")
-		default:
+		case <-time.After(100 * time.Millisecond):
 		}
 	}
 
@@ -1468,8 +1470,8 @@ func TestDB_BatchFull(t *testing.T) {
 
 	// not triggered yet
 	select {
-	case <-ch:
-		t.Fatalf("batch triggered too early")
+	case err := <-ch:
+		t.Fatalf("batch triggered too early (err: %v)", err)
 	default:
 	}
 
@@ -1776,7 +1778,7 @@ func TestDB_MaxSizeExceededCanOpenWithHighMmap(t *testing.T) {
 // open. https://github.com/etcd-io/bbolt/issues/928
 func TestDB_MaxSizeExceededDoesNotGrow(t *testing.T) {
 	if runtime.GOOS != "windows" {
-		t.SkipNow()
+		t.Skip("windows-only: the MaxSize growth regression of issue #928 lives in the Windows mmap accounting")
 	}
 
 	// Build a filled database to use as the base for all sub-tests.
@@ -1866,7 +1868,7 @@ func TestDB_MaxSizeExceededDoesNotGrow(t *testing.T) {
 
 func TestDB_WindowsMMapReadsAndWritesWithMaxSize(t *testing.T) {
 	if runtime.GOOS != "windows" {
-		t.SkipNow()
+		t.Skip("windows-only: exercises reads and writes over a mapping opened at MaxSize, a Windows mmap path")
 	}
 
 	base := createFilledDB(t, nil, 4*1024*1024, 2000)
@@ -1944,7 +1946,7 @@ func TestDB_WindowsMMapReadsAndWritesWithMaxSize(t *testing.T) {
 
 func TestDB_MaxSizeWithHighInitialMMapDoesNotGrowOnWrite(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.SkipNow()
+		t.Skip("skipped on Windows: Windows alloc-size accounting may let the file exceed MaxSize on write (see mmap accounting in db.go), so the no-grow invariant is Unix-only here")
 	}
 
 	maxSize := 64 * 1024 * 1024
