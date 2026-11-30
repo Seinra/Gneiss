@@ -458,7 +458,7 @@ func (tx *Tx) WriteTo(w io.Writer) (n int64, err error) {
 	nn, err := w.Write(buf)
 	n += int64(nn)
 	if err != nil {
-		return n, fmt.Errorf("meta 0 copy: %s", err)
+		return n, fmt.Errorf("meta 0 copy: %w", err)
 	}
 
 	// Write meta 1 with a lower transaction id.
@@ -468,7 +468,7 @@ func (tx *Tx) WriteTo(w io.Writer) (n int64, err error) {
 	nn, err = w.Write(buf)
 	n += int64(nn)
 	if err != nil {
-		return n, fmt.Errorf("meta 1 copy: %s", err)
+		return n, fmt.Errorf("meta 1 copy: %w", err)
 	}
 
 	// Copy data pages using a SectionReader to avoid affecting f's offset.
