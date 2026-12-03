@@ -895,3 +895,210 @@ func TestE2VacuumImageByteIdentity(t *testing.T) {
 		t.Fatalf("vacuum images differ: plain=%d bytes ctx=%d bytes", len(plainBytes), len(ctxBytes))
 	}
 }
+
+// TestE2BatchContextMidFnCancel pins R3-001 (Unidad E-b): BatchContext must
+// observe a ctx cancelled mid-flight, not just the pre-enqueue ctx.Err
+// check — mirroring UpdateContext/ViewContext, the ctx error prevails over
+// a nil fn result. fn cancels its own ctx (so both errCh and ctx.Done may
+// be ready at select time) and returns nil; the assert pins context.Canceled
+// for every iteration, closing the both-ready scheduling race where the old
+// code could return nil. The 25-iteration loop defeats select's random
+// choice among ready cases.
+func TestE2BatchContextMidFnCancel(t *testing.T) {
+	db := openE2TestDB(t)
+	for i := 0; i < 25; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		err := db.BatchContext(ctx, func(tx *Tx) error {
+			cancel()
+			return nil
+		})
+		cancel()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("iter %d: err = %v, want context.Canceled (mid-flight cancel unobserved)", i, err)
+		}
+	}
+}
+
+// openE2FTSTestDB abre una base temporal con el índice FTS "docs" de 4
+// documentos (el mismo seed que TestE2FTSSearchQ) para los pins de borde.
+func openE2FTSTestDB(t *testing.T) *DB {
+	t.Helper()
+	db := openE2TestDB(t)
+	if err := db.Update(func(tx *Tx) error {
+		if err := tx.CreateFTSIndex([]byte("docs")); err != nil {
+			return err
+		}
+		index := []struct {
+			id   uint64
+			text string
+		}{
+			{1, "the quick brown fox"},
+			{2, "quick brown dog"},
+			{3, "lazy dog sleeps"},
+			{4, "quick fox jumps"},
+		}
+		for _, d := range index {
+			if err := tx.FTSIndex([]byte("docs"), d.id, d.text); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	return db
+}
+
+// TestE2FTSSearchQBoundaries pins R3-003 (Unidad E-b): FTSSearchQ boundary
+// inputs must return empty results with nil error — never silent wrong docs
+// and never an error on the documented Limit/Offset edges (Limit <= 0 = no
+// limit, Offset < 0 = 0, Offset beyond total = empty).
+func TestE2FTSSearchQBoundaries(t *testing.T) {
+	rowIDs := func(res []FTSResult) []uint64 {
+		var out []uint64
+		for _, r := range res {
+			out = append(out, r.RowID)
+		}
+		return out
+	}
+	query := func(t *testing.T, db *DB, q FTSQuery) []FTSResult {
+		t.Helper()
+		var res []FTSResult
+		if err := db.View(func(tx *Tx) error {
+			var err error
+			res, err = tx.FTSSearchQ([]byte("docs"), q)
+			return err
+		}); err != nil {
+			t.Fatalf("view: %v", err)
+		}
+		return res
+	}
+
+	t.Run("Not-only-empty", func(t *testing.T) {
+		db := openE2FTSTestDB(t)
+		if res := query(t, db, FTSQuery{Not: []string{"quick"}}); len(res) != 0 {
+			t.Fatalf("got %v, want empty", rowIDs(res))
+		}
+	})
+
+	t.Run("punctuation-only-Any-empty", func(t *testing.T) {
+		db := openE2FTSTestDB(t)
+		if res := query(t, db, FTSQuery{Any: []string{"!!! ...", "   "}}); len(res) != 0 {
+			t.Fatalf("got %v, want empty", rowIDs(res))
+		}
+	})
+
+	t.Run("unknown-term-empty", func(t *testing.T) {
+		db := openE2FTSTestDB(t)
+		if res := query(t, db, FTSQuery{Any: []string{"zzz-no-such-term"}}); len(res) != 0 {
+			t.Fatalf("got %v, want empty", rowIDs(res))
+		}
+	})
+
+	t.Run("All-with-unknown-term-empty", func(t *testing.T) {
+		db := openE2FTSTestDB(t)
+		if res := query(t, db, FTSQuery{All: []string{"quick", "zzz-no-such-term"}}); len(res) != 0 {
+			t.Fatalf("got %v, want empty", rowIDs(res))
+		}
+	})
+
+	t.Run("Limit-zero-and-negative-mean-all", func(t *testing.T) {
+		db := openE2FTSTestDB(t)
+		full := query(t, db, FTSQuery{Any: []string{"quick"}})
+		if len(full) < 3 {
+			t.Fatalf("seed guard: full=%v", rowIDs(full))
+		}
+		for _, lim := range []int{0, -5} {
+			got := query(t, db, FTSQuery{Any: []string{"quick"}, Limit: lim})
+			if fmt.Sprintf("%v", rowIDs(got)) != fmt.Sprintf("%v", rowIDs(full)) {
+				t.Fatalf("Limit=%d: got %v, want %v", lim, rowIDs(got), rowIDs(full))
+			}
+		}
+	})
+
+	t.Run("Limit-head-exact-beyond", func(t *testing.T) {
+		db := openE2FTSTestDB(t)
+		full := query(t, db, FTSQuery{Any: []string{"quick"}})
+		if len(full) < 3 {
+			t.Fatalf("seed guard: full=%v", rowIDs(full))
+		}
+		if got := query(t, db, FTSQuery{Any: []string{"quick"}, Limit: 1}); fmt.Sprintf("%v", rowIDs(got)) != fmt.Sprintf("%v", rowIDs(full)[:1]) {
+			t.Fatalf("Limit=1: got %v, want %v", rowIDs(got), rowIDs(full)[:1])
+		}
+		for _, lim := range []int{len(full), len(full) + 100} {
+			got := query(t, db, FTSQuery{Any: []string{"quick"}, Limit: lim})
+			if fmt.Sprintf("%v", rowIDs(got)) != fmt.Sprintf("%v", rowIDs(full)) {
+				t.Fatalf("Limit=%d: got %v, want %v", lim, rowIDs(got), rowIDs(full))
+			}
+		}
+	})
+
+	t.Run("Offset-negative-is-zero", func(t *testing.T) {
+		db := openE2FTSTestDB(t)
+		zero := query(t, db, FTSQuery{Any: []string{"quick"}, Offset: 0})
+		neg := query(t, db, FTSQuery{Any: []string{"quick"}, Offset: -3})
+		if fmt.Sprintf("%v", rowIDs(neg)) != fmt.Sprintf("%v", rowIDs(zero)) {
+			t.Fatalf("Offset=-3: got %v, want %v", rowIDs(neg), rowIDs(zero))
+		}
+	})
+
+	t.Run("Offset-at-and-beyond-len-empty", func(t *testing.T) {
+		db := openE2FTSTestDB(t)
+		full := query(t, db, FTSQuery{Any: []string{"quick"}})
+		if len(full) < 3 {
+			t.Fatalf("seed guard: full=%v", rowIDs(full))
+		}
+		for _, off := range []int{len(full), len(full) + 10} {
+			if res := query(t, db, FTSQuery{Any: []string{"quick"}, Offset: off}); len(res) != 0 {
+				t.Fatalf("Offset=%d: got %v, want empty", off, rowIDs(res))
+			}
+		}
+	})
+
+	t.Run("Limit-Offset-combined-tail", func(t *testing.T) {
+		db := openE2FTSTestDB(t)
+		full := query(t, db, FTSQuery{Any: []string{"quick"}})
+		if len(full) < 3 {
+			t.Fatalf("seed guard: full=%v", rowIDs(full))
+		}
+		got := query(t, db, FTSQuery{Any: []string{"quick"}, Limit: 10, Offset: len(full) - 1})
+		want := rowIDs(full)[len(full)-1:]
+		if fmt.Sprintf("%v", rowIDs(got)) != fmt.Sprintf("%v", want) {
+			t.Fatalf("got %v, want %v (full=%v)", rowIDs(got), want, rowIDs(full))
+		}
+	})
+
+	t.Run("missing-index-fail-closed", func(t *testing.T) {
+		db := openE2FTSTestDB(t)
+		if err := db.View(func(tx *Tx) error {
+			_, err := tx.FTSSearchQ([]byte("no-such-index"), FTSQuery{Any: []string{"quick"}})
+			if !errors.Is(err, berrors.ErrBucketNotFound) {
+				t.Fatalf("err = %v, want bucket-not-found", err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("view: %v", err)
+		}
+	})
+
+	t.Run("empty-index-empty", func(t *testing.T) {
+		db := openE2TestDB(t)
+		if err := db.Update(func(tx *Tx) error {
+			return tx.CreateFTSIndex([]byte("empty"))
+		}); err != nil {
+			t.Fatalf("create index: %v", err)
+		}
+		if err := db.View(func(tx *Tx) error {
+			res, err := tx.FTSSearchQ([]byte("empty"), FTSQuery{Any: []string{"quick"}})
+			if err != nil {
+				return err
+			}
+			if len(res) != 0 {
+				t.Fatalf("got %v, want empty", rowIDs(res))
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("view: %v", err)
+		}
+	})
+}
