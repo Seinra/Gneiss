@@ -182,6 +182,7 @@ func doPowerFailure(t *testing.T, du time.Duration, fsType dmflakey.FSType, mkfs
 		}
 	}()
 
+	// Run the workload for the configured duration, then cut the power.
 	time.Sleep(du)
 	t.Logf("simulate power failure")
 
@@ -306,6 +307,7 @@ func unmountAll(target string) error {
 		if err := unix.Unmount(target, 0); err != nil {
 			switch err {
 			case unix.EBUSY:
+				// The kernel still holds the mount; back off and retry.
 				time.Sleep(500 * time.Millisecond)
 				continue
 			case unix.EINVAL:

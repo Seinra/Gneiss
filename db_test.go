@@ -760,6 +760,7 @@ func TestDB_Concurrent_WriteTo_and_ConsistentRead(t *testing.T) {
 	wg.Add(wtxs * rtxs)
 	f := func(round int, tx *gneiss.Tx) {
 		defer wg.Done()
+		// Jitter the rounds so concurrent CopyFile calls overlap in flight.
 		time.Sleep(time.Duration(rand.Intn(200)+10) * time.Millisecond)
 		f := filepath.Join(t.TempDir(), fmt.Sprintf("%d-bolt-", round))
 		err := tx.CopyFile(f, 0600)
@@ -1577,6 +1578,7 @@ func TestDB_Batch_GroupCommit_Pin(t *testing.T) {
 		for i := 0; i < size-1; i++ {
 			go put(i)
 		}
+		// Let size-1 puts queue in the batch so the last one exercises coalescing.
 		time.Sleep(10 * time.Millisecond)
 		go put(size - 1)
 		for i := 0; i < size; i++ {

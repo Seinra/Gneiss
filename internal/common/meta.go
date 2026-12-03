@@ -40,12 +40,15 @@ func (m *Meta) Copy(dest *Meta) {
 	*dest = *m
 }
 
-// Write writes the meta onto a page.
-func (m *Meta) Write(p *Page) {
+// Write writes the meta onto a page. noFreelistSync reports the DB option:
+// with it, PgidNoFreelist is the expected persisted freelist value.
+func (m *Meta) Write(p *Page, noFreelistSync bool) {
 	if m.root.root >= m.pgid {
 		panic(fmt.Sprintf("root bucket pgid (%d) above high water mark (%d)", m.root.root, m.pgid))
-	} else if m.freelist >= m.pgid && m.freelist != PgidNoFreelist {
-		// TODO: reject pgidNoFreeList if !NoFreelistSync
+	} else if m.freelist >= m.pgid && (m.freelist != PgidNoFreelist || !noFreelistSync) {
+		// With NoFreelistSync the unwritten freelist stays PgidNoFreelist
+		// by design (tx.go); without it, PgidNoFreelist is corrupt: a
+		// synced freelist must be a real pgid below the high water mark.
 		panic(fmt.Sprintf("freelist pgid (%d) above high water mark (%d)", m.freelist, m.pgid))
 	}
 
