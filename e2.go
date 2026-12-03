@@ -266,36 +266,38 @@ func (db *DB) e2ReplaceFileWith(ctx context.Context, tmpPath string, progress fu
 	return nil
 }
 
-// e2CopyImageBytes espeja copyImageBytes (vacuum.go) reportando
-// progress(done, total) tras cada chunk. Cancel-safe: ctx solo aborta
-// antes del primer byte (off==0); tras iniciar la sobrescritura se
-// ignora para no dejar imagen torn. En error con el mapping abajo
-// conserva el tmp (removeTmp=false en el llamador) y el error cita su
-// path para recuperación, igual que el original.
-func (db *DB) e2CopyImageBytes(ctx context.Context, tmpPath string, size int64, progress func(done, total uint64)) error {
+// e2CopyImageCore es el núcleo compartido de copia con copyImageBytes
+// (vacuum.go): mismo open/chunk-1MiB/writeAt/Truncate/fdatasync y mismos
+// mensajes `vacuum: …`. vacuum.go es la referencia intocable; el núcleo
+// vive aquí para que la variante e2 no duplique el loop. Lo solo-e2
+// (aborto por ctx antes del primer byte, progreso nil-safe por chunk)
+// entra como hooks: beforeFirst corre una vez tras abrir el backup y
+// antes de sobrescribir; onChunk corre tras cada chunk con el offset ya
+// avanzado (nil = sin reporte).
+func (db *DB) e2CopyImageCore(tmpPath string, size int64, beforeFirst func() error, onChunk func(off int64)) error {
 	tmpFile, err := os.Open(tmpPath)
 	if err != nil {
 		return fmt.Errorf("vacuum: open backup: %w", err)
 	}
 	defer func() { _ = tmpFile.Close() }()
 
+	if beforeFirst != nil {
+		if err := beforeFirst(); err != nil {
+			return err
+		}
+	}
 	const chunk = 1 << 20
 	buf := make([]byte, chunk)
 	var off int64
 	for off < size {
-		if off == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
 		n, rerr := tmpFile.ReadAt(buf[:min(int64(len(buf)), size-off)], off)
 		if n > 0 {
 			if _, werr := db.ops.writeAt(buf[:n], off); werr != nil {
 				return fmt.Errorf("vacuum: copy at offset %d: %w", off, werr)
 			}
 			off += int64(n)
-			if progress != nil {
-				progress(uint64(off), uint64(size))
+			if onChunk != nil {
+				onChunk(off)
 			}
 		}
 		if rerr != nil {
@@ -309,6 +311,21 @@ func (db *DB) e2CopyImageBytes(ctx context.Context, tmpPath string, size int64, 
 		return fmt.Errorf("vacuum: sync: %w", err)
 	}
 	return nil
+}
+
+// e2CopyImageBytes espeja copyImageBytes (vacuum.go) delegando en
+// e2CopyImageCore: solo agrega el aborto por ctx antes del primer byte
+// (error ctx sin envolver) y el reporte progress(done, total) nil-safe
+// tras cada chunk. Cancel-safe: tras iniciar la sobrescritura el ctx se
+// ignora para no dejar imagen torn. En error con el mapping abajo
+// conserva el tmp (removeTmp=false en el llamador) y el error cita su
+// path para recuperación, igual que el original.
+func (db *DB) e2CopyImageBytes(ctx context.Context, tmpPath string, size int64, progress func(done, total uint64)) error {
+	var onChunk func(off int64)
+	if progress != nil {
+		onChunk = func(off int64) { progress(uint64(off), uint64(size)) }
+	}
+	return db.e2CopyImageCore(tmpPath, size, func() error { return ctx.Err() }, onChunk)
 }
 
 // ---------------------------------------------------------------------------

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"sync"
 	"testing"
@@ -726,4 +727,171 @@ func TestE2FTSSearchQ(t *testing.T) {
 			t.Fatalf("view: %v", err)
 		}
 	})
+}
+
+// TestE2CopyImageBytesCtxAbort pins R3-002 (Unidad E-a): a cancelled ctx
+// aborts the copy before the first byte with the ctx error. Cancel-safe:
+// once copying starts the ctx is ignored (see
+// cancel-during-copy-completes-without-tear); these unit tests pin the
+// abort side of that contract at the copy seam, directly on
+// e2CopyImageBytes (no locks, no remap).
+func TestE2CopyImageBytesCtxAbort(t *testing.T) {
+	t.Run("cancelled-aborts-before-first-byte", func(t *testing.T) {
+		db := openE2TestDB(t)
+		if err := db.Update(func(tx *Tx) error {
+			return tx.Bucket([]byte("e2data")).Put([]byte("k"), []byte("v"))
+		}); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		tmpPath, _, err := db.compactToTemp()
+		if err != nil {
+			t.Fatalf("compactToTemp: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Remove(tmpPath)
+			_ = os.Remove(tmpPath + walFileSuffix)
+		})
+		size, err := vacuumImageSize(tmpPath)
+		if err != nil {
+			t.Fatalf("image size: %v", err)
+		}
+		if size == 0 {
+			t.Fatal("seed guard: compacted image is empty")
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err = db.e2CopyImageBytes(ctx, tmpPath, size, func(done, total uint64) {
+			t.Error("progress called on aborted copy")
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if got := e2Get(t, db, "k"); !bytes.Equal(got, []byte("v")) {
+			t.Fatalf("aborted copy touched live data: k = %q", got)
+		}
+	})
+
+	t.Run("cancelled-empty-image-aborts", func(t *testing.T) {
+		// Throwaway DB without fatal-on-close cleanup: the pre-E-a code
+		// truncates the live file even for an empty image (the off==0
+		// check lives inside the loop and never runs), so the handle is
+		// closed best-effort here instead.
+		dir := t.TempDir()
+		db, err := Open(dir+"/empty-abort.db", 0o600, nil)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		emptyPath := dir + "/empty.img"
+		if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
+			t.Fatalf("write empty image: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := db.e2CopyImageBytes(ctx, emptyPath, 0, nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	})
+}
+
+// TestE2VacuumImageByteIdentity guards the E-a shared copy core: the
+// context variant must emit byte-identical output to the plain vacuum
+// path on identical input, with data intact and final progress
+// done==total. It passes before and after the dehydration (PRESERVE
+// guard, no RED claimed). The >1MiB value forces the multi-chunk span of
+// the 1MiB copy loop.
+func TestE2VacuumImageByteIdentity(t *testing.T) {
+	seed := func(t *testing.T, path string) *DB {
+		t.Helper()
+		db, err := Open(path, 0o600, nil)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := db.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+		})
+		if err := db.Update(func(tx *Tx) error {
+			bkt, err := tx.CreateBucketIfNotExists([]byte("e2data"))
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 20; i++ {
+				if err := bkt.Put([]byte(fmt.Sprintf("k%02d", i)), []byte(fmt.Sprintf("v%02d", i))); err != nil {
+					return err
+				}
+			}
+			big := bytes.Repeat([]byte("0123456789abcdef"), 160000) // 2.56MiB, multi-chunk
+			return bkt.Put([]byte("big"), big)
+		}); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		return db
+	}
+	dir := t.TempDir()
+	dbPlain := seed(t, dir+"/plain.db")
+	dbCtx := seed(t, dir+"/ctx.db")
+
+	if err := dbPlain.VacuumInPlace(false); err != nil {
+		t.Fatalf("vacuum: %v", err)
+	}
+	var calls int
+	var lastDone, lastTotal uint64
+	if err := dbCtx.VacuumInPlaceContext(context.Background(), false, func(done, total uint64) {
+		calls++
+		lastDone, lastTotal = done, total
+	}); err != nil {
+		t.Fatalf("vacuum ctx: %v", err)
+	}
+	if calls < 2 {
+		t.Fatalf("progress calls = %d, want >=2 (multi-chunk copy)", calls)
+	}
+	if lastDone != lastTotal || lastTotal == 0 {
+		t.Fatalf("last progress done=%d total=%d, want done==total>0", lastDone, lastTotal)
+	}
+
+	readAll := func(t *testing.T, db *DB) map[string]string {
+		t.Helper()
+		out := make(map[string]string)
+		if err := db.View(func(tx *Tx) error {
+			return tx.Bucket([]byte("e2data")).ForEach(func(k, v []byte) error {
+				out[string(k)] = string(v)
+				return nil
+			})
+		}); err != nil {
+			t.Fatalf("view: %v", err)
+		}
+		return out
+	}
+	gotPlain, gotCtx := readAll(t, dbPlain), readAll(t, dbCtx)
+	if len(gotPlain) != 21 || len(gotCtx) != 21 {
+		t.Fatalf("keys plain=%d ctx=%d, want 21 each", len(gotPlain), len(gotCtx))
+	}
+	for k, v := range gotPlain {
+		if gotCtx[k] != v {
+			t.Fatalf("key %q differs between vacuum paths", k)
+		}
+	}
+
+	// Close before comparing files (Close is idempotent; the seed
+	// cleanups re-close safely). WAL is reset by both vacuum paths, so
+	// only the main images are compared.
+	if err := dbPlain.Close(); err != nil {
+		t.Fatalf("close plain: %v", err)
+	}
+	if err := dbCtx.Close(); err != nil {
+		t.Fatalf("close ctx: %v", err)
+	}
+	plainBytes, err := os.ReadFile(dir + "/plain.db")
+	if err != nil {
+		t.Fatalf("read plain image: %v", err)
+	}
+	ctxBytes, err := os.ReadFile(dir + "/ctx.db")
+	if err != nil {
+		t.Fatalf("read ctx image: %v", err)
+	}
+	if !bytes.Equal(plainBytes, ctxBytes) {
+		t.Fatalf("vacuum images differ: plain=%d bytes ctx=%d bytes", len(plainBytes), len(ctxBytes))
+	}
 }
