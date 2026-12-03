@@ -1040,6 +1040,8 @@ func (db *DB) init() error {
 	p.SetCount(0)
 
 	// Write the buffer to our data file.
+	// gofail: var metaInitWriteError string
+	// return errors.New(metaInitWriteError)
 	if _, err := db.ops.writeAt(buf, 0); err != nil {
 		db.Logger().Errorf("writeAt failed: %v", err)
 		return err

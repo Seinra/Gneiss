@@ -463,11 +463,6 @@ func TestOpen_Check(t *testing.T) {
 	}
 }
 
-// Ensure that write errors to the meta file handler during initialization are returned.
-func TestOpen_MetaInitWriteError(t *testing.T) {
-	t.Skip("pending")
-}
-
 // Ensure that a database that is too small returns an error.
 func TestOpen_FileTooSmall(t *testing.T) {
 	path := tempfile()

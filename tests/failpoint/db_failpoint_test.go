@@ -31,26 +31,59 @@ func TestFailpoint_MapFail(t *testing.T) {
 	require.ErrorContains(t, err, "map somehow failed")
 }
 
-// ensures when munmap fails, the flock is unlocked
-func TestFailpoint_UnmapFail_DbClose(t *testing.T) {
-	//unmap error on db close
-	//we need to open the db first, and then enable the error.
-	//otherwise the db cannot be opened.
+// ensures a meta-init write failure fails Open fail-closed with the injected error.
+func TestFailpoint_MetaInitWriteError(t *testing.T) {
+	err := gofail.Enable("metaInitWriteError", `return("meta init write failed")`)
+	require.NoError(t, err)
+	defer func() {
+		err = gofail.Disable("metaInitWriteError")
+		require.NoError(t, err)
+	}()
+
 	f := filepath.Join(t.TempDir(), "db")
+	_, err = gneiss.Open(f, 0600, nil)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "meta init write failed")
+}
+
+func TestFailpoint_UnmapFail_DbClose(t *testing.T) {
+	//unmap error on close/remap.
+	//we need to open the db first, and then enable the error:
+	//a fresh open never unmaps, so enabling before open can never
+	//fail the open and leaks the failpoint into later tests.
+	db := btesting.MustCreateDB(t)
 
 	err := gofail.Enable("unmapError", `return("unmap somehow failed")`)
 	require.NoError(t, err)
-	_, err = gneiss.Open(f, 0600, nil)
+	// Best-effort cleanup: the explicit Disable below already asserts
+	// success, this only guards the early-failure paths from leaking
+	// unmapError into the rest of the package.
+	defer func() {
+		_ = gofail.Disable("unmapError")
+	}()
+
+	// Force file growth so the remap path unmaps the old mapping;
+	// the injected unmapError must fail the write.
+	err = db.Fill([]byte("data"), 1, 10000,
+		func(tx int, k int) []byte { return []byte(fmt.Sprintf("%04d", k)) },
+		func(tx int, k int) []byte { return make([]byte, 100) },
+	)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "unmap somehow failed")
-	//disable the error, and try to reopen the db
+
+	//disable the error, and try to reopen the db:
+	//a clean reopen proves the flock was released.
 	err = gofail.Disable("unmapError")
 	require.NoError(t, err)
+	db.MustClose()
+	db.MustReopen()
 
-	db, err := gneiss.Open(f, 0600, &gneiss.Options{Timeout: 30 * time.Second})
+	err = db.Fill([]byte("data"), 1, 10000,
+		func(tx int, k int) []byte { return []byte(fmt.Sprintf("%04d", k)) },
+		func(tx int, k int) []byte { return make([]byte, 100) },
+	)
 	require.NoError(t, err)
-	err = db.Close()
-	require.NoError(t, err)
+	db.MustClose()
 }
 
 func TestFailpoint_mLockFail(t *testing.T) {
