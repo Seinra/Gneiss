@@ -377,6 +377,7 @@ func (w *worker) run() (historyRecords, error) {
 
 				rs = append(rs, rec)
 				if w.conf.workInterval != (duration{}) {
+					// Pace the synthetic workload per the configured interval.
 					time.Sleep(randomDurationInRange(w.conf.workInterval.min, w.conf.workInterval.max))
 				}
 
@@ -443,6 +444,7 @@ func executeRead(tx *gneiss.Tx, bucket []byte, key []byte, readInterval duration
 	b := tx.Bucket(bucket)
 
 	initialVal := b.Get(key)
+	// Widen the window in which a concurrent write could dirty this read.
 	time.Sleep(randomDurationInRange(readInterval.min, readInterval.max))
 	val := b.Get(key)
 
@@ -885,7 +887,7 @@ func TestConcurrentRepeatableRead(t *testing.T) {
 					}
 				}()
 				time.Sleep(500 * time.Millisecond)
-
+				// Let the long-running read get in flight before the writes land.
 				t.Logf("Perform %d write operations after starting a long running read operation", writeOperationCountInBetween)
 				for j := 0; j < writeOperationCountInBetween; j++ {
 					err := db.Update(func(tx *gneiss.Tx) error {
@@ -944,6 +946,7 @@ func executeLongRunningRead(t *testing.T, name string, db *gneiss.DB, bucket []b
 			default:
 			}
 
+			// Poll the same read; any drift from initialVal is a dirty read.
 			time.Sleep(randomDurationInRange(readInterval.min, readInterval.max))
 			val := b.Get(key)
 

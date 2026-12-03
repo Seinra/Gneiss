@@ -656,7 +656,7 @@ func (tx *Tx) writeMeta() error {
 	lg := tx.db.Logger()
 	buf := make([]byte, tx.db.pageSize)
 	p := tx.db.pageInBuffer(buf, 0)
-	tx.meta.Write(p)
+	tx.meta.Write(p, tx.db.NoFreelistSync)
 
 	// R1 WAL sidecar (S1): the commit record (raw meta page bytes) plus
 	// the WAL fsync precede the meta write. Order: data → WAL+fsync →

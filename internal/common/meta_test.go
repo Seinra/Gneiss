@@ -1,7 +1,9 @@
 package common
 
 import (
+	"fmt"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
@@ -22,4 +24,33 @@ func TestMeta_Validate(t *testing.T) {
 
 	// A zero page size is rejected even when the checksum matches.
 	require.ErrorIs(t, newMeta(0).Validate(), errors.ErrInvalid)
+}
+
+func TestMeta_Write_RejectsPgidNoFreelistWhenSync(t *testing.T) {
+	newPage := func() *Page {
+		buf := make([]byte, 4096)
+		return (*Page)(unsafe.Pointer(&buf[0]))
+	}
+	newMeta := func() *Meta {
+		m := &Meta{}
+		m.root.root = 1
+		m.freelist = PgidNoFreelist
+		m.pgid = 3
+		m.txid = 4
+		return m
+	}
+
+	// NoFreelistSync=true: PgidNoFreelist is the expected persisted value.
+	require.NotPanics(t, func() { newMeta().Write(newPage(), true) })
+
+	// NoFreelistSync=false: a synced freelist must be a real pgid,
+	// so PgidNoFreelist panics fail-closed.
+	func() {
+		defer func() {
+			r := recover()
+			require.NotNil(t, r)
+			require.Contains(t, fmt.Sprint(r), "freelist pgid")
+		}()
+		newMeta().Write(newPage(), false)
+	}()
 }

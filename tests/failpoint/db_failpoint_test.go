@@ -252,6 +252,7 @@ func TestIssue72(t *testing.T) {
 		bk := tx.Bucket(bucketName)
 
 		go func() {
+			// Give the mutator goroutine time to race the in-flight Put (issue 72 repro).
 			time.Sleep(3 * time.Second)
 			copy(key, updatedKey)
 		}()

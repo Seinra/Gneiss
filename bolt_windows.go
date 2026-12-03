@@ -95,7 +95,12 @@ func mmap(db *DB, sz int) error {
 		return os.NewSyscallError("CloseHandle", err)
 	}
 
-	// Convert to a byte array.
+	// Convert to a byte array. Safe: addr is the page-aligned base of a
+	// freshly created file mapping of sz bytes, and the array type only
+	// reserves address space — live access stays within db.datasz.
+	// NOTE: go vet flags this (possible misuse of unsafe.Pointer) for every
+	// uintptr-origin conversion; no formulation silences it without changing
+	// db.data's type, so the warning stands as an accepted Windows-mmap idiom.
 	db.data = (*[common.MaxMapSize]byte)(unsafe.Pointer(addr))
 	db.datasz = sz
 
