@@ -54,3 +54,23 @@ func TestMeta_Write_RejectsPgidNoFreelistWhenSync(t *testing.T) {
 		newMeta().Write(newPage(), false)
 	}()
 }
+
+func TestMeta_Write_RejectsRealFreelistAboveHWM(t *testing.T) {
+	newPage := func() *Page {
+		buf := make([]byte, 4096)
+		return (*Page)(unsafe.Pointer(&buf[0]))
+	}
+	newMeta := func() *Meta {
+		m := &Meta{}
+		m.root.root = 1
+		m.freelist = 9
+		m.pgid = 3
+		m.txid = 4
+		return m
+	}
+
+	// A real freelist pgid at/above the high water mark panics under both
+	// flag values — the exemption covers only PgidNoFreelist with sync off.
+	require.Panics(t, func() { newMeta().Write(newPage(), true) })
+	require.Panics(t, func() { newMeta().Write(newPage(), false) })
+}
