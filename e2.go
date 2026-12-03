@@ -115,11 +115,15 @@ func (db *DB) ViewContext(ctx context.Context, fn func(*Tx) error) error {
 	return tx.Rollback()
 }
 
-// BatchContext replica Batch con cancelación: chequea ctx antes de encolar
-// y mientras espera el resultado del lote. Si ctx muere esperando, retorna
-// ctx.Err(); la llamada ya encolada puede aún ejecutarse en el lote (el
-// canal de resultado tiene buffer 1, el lote nunca se bloquea por el
-// abandono). El reintento solo (trySolo) usa UpdateContext con el mismo ctx.
+// BatchContext replica Batch con cancelación: chequea ctx antes de encolar,
+// mientras espera el resultado del lote y tras recibirlo. Si ctx muere
+// esperando, retorna ctx.Err(); la llamada ya encolada puede aún ejecutarse
+// en el lote (el canal de resultado tiene buffer 1, el lote nunca se
+// bloquea por el abandono). Tras recibir el resultado, el error de fn
+// prevalece siempre; sobre un resultado nil prevalece ctx.Err() (igual que
+// UpdateContext). El reintento solo (trySolo) usa UpdateContext con el
+// mismo ctx. Nota: enqueue/timer/calls duplica a db.Batch a propósito
+// (variante ctx + UpdateContext en trySolo); mantener ambas en sync.
 func (db *DB) BatchContext(ctx context.Context, fn func(*Tx) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -144,7 +148,16 @@ func (db *DB) BatchContext(ctx context.Context, fn func(*Tx) error) error {
 		if err == trySolo {
 			err = db.UpdateContext(ctx, fn)
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		// R3-001: ctx puede haber muerto en la ventana entre el envío del
+		// resultado y su recepción; sin este chequeo un nil enmascara la
+		// cancelación (carrera entre ambos casos del select).
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -239,6 +252,8 @@ func (db *DB) VacuumInPlaceContext(ctx context.Context, allowOpenReaders bool, p
 // una vez iniciado el copiado se completa aunque ctx se cancele, para no
 // dejar el archivo vivo a medio sobrescribir (torn). El llamador debe
 // retener los locks de escritor y meta con ventana de lectores vacía.
+// progress corre sincrónico bajo ambos locks: debe ser rápido, no
+// bloqueante y sin reentrar al DB.
 func (db *DB) e2ReplaceFileWith(ctx context.Context, tmpPath string, progress func(done, total uint64)) error {
 	size, err := vacuumImageSize(tmpPath)
 	if err != nil {
@@ -449,7 +464,9 @@ type MergeFunc func(base, cur []byte) (next []byte, err error)
 // updateFn(cur) = merge(base, cur): converge bajo contención cuando merge
 // es conmutativa respecto a reintentos (p. ej. contador, unión de sets).
 // Un error de merge aborta sin reintentar; reintentos agotados devuelven el
-// último ErrCASConflict.
+// último ErrCASConflict. Sobrecarga intencional junto a
+// Tx.UpdateCASMerge (bucket,key,base,merge): esta es nivel DB con
+// reintentos; no unificar, cada una sirve a su capa.
 func (db *DB) UpdateCASMerge(bucket, key []byte, merge MergeFunc, maxRetries int) error {
 	var base []byte
 	if err := db.View(func(tx *Tx) error {
@@ -582,9 +599,7 @@ func (tx *Tx) FTSSearchQ(name []byte, q FTSQuery) ([]FTSResult, error) {
 		return nil, err
 	}
 
-	anyToks := ftsTokenizeAll(q.Any)
-	allToks := ftsTokenizeAll(q.All)
-	notToks := ftsTokenizeAll(q.Not)
+	anyToks, allToks, notToks := ftsQTokenize(q)
 	if len(anyToks) == 0 && len(allToks) == 0 {
 		return nil, nil
 	}
@@ -594,10 +609,30 @@ func (tx *Tx) FTSSearchQ(name []byte, q FTSQuery) ([]FTSResult, error) {
 	if docCount == 0 {
 		return nil, nil
 	}
-	n := float64(docCount)
-	avgdl := float64(totalTokens) / n
 
-	// Postings por token (una sola lectura por token distinto).
+	_, matched, candidates, err := ftsQPostings(terms, anyToks, allToks)
+	if err != nil {
+		return nil, err
+	}
+	results, err := ftsQScore(terms, docs, docCount, totalTokens, candidates, matched, anyToks, allToks, notToks)
+	if err != nil {
+		return nil, err
+	}
+	return ftsQPaginate(results, q.Limit, q.Offset), nil
+}
+
+// ftsQTokenize es la etapa 1 de FTSSearchQ: tokeniza cada frase de
+// Any/All/Not y une los tokens sin duplicados (igual que FTSSearch
+// tokeniza su query).
+func ftsQTokenize(q FTSQuery) (anyToks, allToks, notToks []string) {
+	return ftsTokenizeAll(q.Any), ftsTokenizeAll(q.All), ftsTokenizeAll(q.Not)
+}
+
+// ftsQPostings es la etapa 2 de FTSSearchQ: lee los postings una sola vez
+// por token distinto de Any/All y construye el mapa de candidatos
+// (rowid → token → tf) más los matches para el score BM25. Sin cambio de
+// semántica respecto al bloque original inline.
+func ftsQPostings(terms *Bucket, anyToks, allToks []string) (map[string][]ftsPosting, []ftsTermMatch, map[uint64]map[string]uint64, error) {
 	postingsOf := make(map[string][]ftsPosting, len(anyToks)+len(allToks))
 	var matched []ftsTermMatch
 	seen := make(map[string]struct{})
@@ -612,7 +647,7 @@ func (tx *Tx) FTSSearchQ(name []byte, q FTSQuery) ([]FTSResult, error) {
 		}
 		postings, err := ftsDecodePostings(raw)
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
 		if len(postings) == 0 {
 			continue
@@ -621,15 +656,6 @@ func (tx *Tx) FTSSearchQ(name []byte, q FTSQuery) ([]FTSResult, error) {
 		matched = append(matched, ftsTermMatch{term: tok, df: float64(len(postings))})
 	}
 
-	// Candidatos: deben contener todos los All y (si hay Any) ≥1 Any.
-	allSet := make(map[string]struct{}, len(allToks))
-	for _, tok := range allToks {
-		allSet[tok] = struct{}{}
-	}
-	anySet := make(map[string]struct{}, len(anyToks))
-	for _, tok := range anyToks {
-		anySet[tok] = struct{}{}
-	}
 	candidates := make(map[uint64]map[string]uint64)
 	for tok, postings := range postingsOf {
 		for _, p := range postings {
@@ -644,6 +670,25 @@ func (tx *Tx) FTSSearchQ(name []byte, q FTSQuery) ([]FTSResult, error) {
 				tfs[tok] = p.tf
 			}
 		}
+	}
+	return postingsOf, matched, candidates, nil
+}
+
+// ftsQScore es la etapa 3 de FTSSearchQ: filtra candidatos (All =
+// intersección pre-score; con Any no vacío exige ≥1 Any; Not excluye) y
+// puntúa con el mismo BM25 + orden score-desc/rowid-asc de FTSSearch.
+// Sin cambio de semántica respecto al bloque original inline.
+func ftsQScore(terms, docs *Bucket, docCount, totalTokens uint64, candidates map[uint64]map[string]uint64, matched []ftsTermMatch, anyToks, allToks, notToks []string) ([]FTSResult, error) {
+	n := float64(docCount)
+	avgdl := float64(totalTokens) / n
+
+	allSet := make(map[string]struct{}, len(allToks))
+	for _, tok := range allToks {
+		allSet[tok] = struct{}{}
+	}
+	anySet := make(map[string]struct{}, len(anyToks))
+	for _, tok := range anyToks {
+		anySet[tok] = struct{}{}
 	}
 	filtered := make([]uint64, 0, len(candidates))
 	for rowid, tfs := range candidates {
@@ -696,9 +741,6 @@ func (tx *Tx) FTSSearchQ(name []byte, q FTSQuery) ([]FTSResult, error) {
 		}
 		filtered = kept
 	}
-	if len(filtered) == 0 {
-		return nil, nil
-	}
 
 	results := make([]FTSResult, 0, len(filtered))
 	for _, rowid := range filtered {
@@ -729,19 +771,24 @@ func (tx *Tx) FTSSearchQ(name []byte, q FTSQuery) ([]FTSResult, error) {
 		}
 		return results[i].RowID < results[j].RowID
 	})
+	return results, nil
+}
 
-	offset := q.Offset
+// ftsQPaginate es la etapa 4 de FTSSearchQ: aplica Offset/Limit post-orden
+// (Offset < 0 = 0; Offset más allá del total = vacío; Limit <= 0 = sin
+// límite). Sin cambio de semántica respecto al bloque original inline.
+func ftsQPaginate(results []FTSResult, limit, offset int) []FTSResult {
 	if offset < 0 {
 		offset = 0
 	}
 	if offset >= len(results) {
-		return nil, nil
+		return nil
 	}
 	results = results[offset:]
-	if q.Limit > 0 && len(results) > q.Limit {
-		results = results[:q.Limit]
+	if limit > 0 && len(results) > limit {
+		results = results[:limit]
 	}
-	return results, nil
+	return results
 }
 
 // FTSSearchQ abre su propia tx de lectura.
