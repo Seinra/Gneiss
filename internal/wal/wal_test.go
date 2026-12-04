@@ -8,10 +8,14 @@ package wal
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	berrors "github.com/Seinra/gneiss/errors"
 )
 
 const walUnitPageSize = 4096
@@ -339,6 +343,205 @@ func TestApplyCommitted_AppliesPagesAndMeta(t *testing.T) {
 	}
 	if !bytes.Equal(back[4*pageSize:5*pageSize], make([]byte, pageSize)) {
 		t.Fatalf("page 4 must stay untouched")
+	}
+}
+
+func TestWriter_NilHandleFailClosed(t *testing.T) {
+	pages := []PageEntry{{Pgid: 3, Overflow: 0, Bytes: fillBytes(walUnitPageSize, 0xA1)}}
+	metaPage := fillBytes(walUnitPageSize, 0x5A)
+
+	var nilWriter *Writer
+	if err := nilWriter.Append(1, pages); !errors.Is(err, berrors.ErrDatabaseNotOpen) {
+		t.Fatalf("nil Append: got %v, want ErrDatabaseNotOpen", err)
+	} else if !strings.Contains(err.Error(), "wal handle broken, reopen database") {
+		t.Fatalf("nil Append message %q lacks fail-closed phrasing", err)
+	}
+	if err := nilWriter.Commit(1, metaPage); !errors.Is(err, berrors.ErrDatabaseNotOpen) {
+		t.Fatalf("nil Commit: got %v, want ErrDatabaseNotOpen", err)
+	} else if !strings.Contains(err.Error(), "wal handle broken, reopen database") {
+		t.Fatalf("nil Commit message %q lacks fail-closed phrasing", err)
+	}
+	if err := nilWriter.Truncate(1); !errors.Is(err, berrors.ErrDatabaseNotOpen) {
+		t.Fatalf("nil Truncate: got %v, want ErrDatabaseNotOpen", err)
+	} else if !strings.Contains(err.Error(), "wal handle broken, reopen database") {
+		t.Fatalf("nil Truncate message %q lacks fail-closed phrasing", err)
+	}
+
+	// A closed writer is a broken handle too: Close nils the file, so every
+	// mutating call must fail closed with the reused sentinel (no new one).
+	path := filepath.Join(t.TempDir(), "closed.wal")
+	writer, err := OpenWriter(path, walUnitPageSize, true, nil)
+	if err != nil {
+		t.Fatalf("OpenWriter failed: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if err := writer.Append(2, pages); !errors.Is(err, berrors.ErrDatabaseNotOpen) {
+		t.Fatalf("closed Append: got %v, want ErrDatabaseNotOpen", err)
+	}
+	if err := writer.Commit(2, metaPage); !errors.Is(err, berrors.ErrDatabaseNotOpen) {
+		t.Fatalf("closed Commit: got %v, want ErrDatabaseNotOpen", err)
+	}
+	if err := writer.Truncate(2); !errors.Is(err, berrors.ErrDatabaseNotOpen) {
+		t.Fatalf("closed Truncate: got %v, want ErrDatabaseNotOpen", err)
+	} else if !strings.Contains(err.Error(), path) {
+		t.Fatalf("closed Truncate error %q does not cite the WAL path", err)
+	}
+}
+
+func TestReadCommitted_MidFileCorruptionFailsClosedWithOffset(t *testing.T) {
+	firstPages := []PageEntry{{Pgid: 3, Overflow: 0, Bytes: fillBytes(walUnitPageSize, 0x11)}}
+	firstMeta := fillBytes(walUnitPageSize, 0x51)
+	secondPages := []PageEntry{{Pgid: 4, Overflow: 0, Bytes: fillBytes(walUnitPageSize, 0x22)}}
+	secondMeta := fillBytes(walUnitPageSize, 0x52)
+
+	var raw []byte
+	raw = appendFrame(raw, 51, firstPages)
+	raw = appendCommit(raw, 51, firstMeta)
+	secondOffset := len(raw)
+	raw = appendFrame(raw, 52, secondPages)
+	raw = appendCommit(raw, 52, secondMeta)
+
+	corruptAt := func(offset int) error {
+		mutated := slices.Clone(raw)
+		mutated[offset] ^= 0xFF
+		path := filepath.Join(t.TempDir(), "midcorrupt.wal")
+		if err := os.WriteFile(path, mutated, 0o600); err != nil {
+			t.Fatalf("seed failed: %v", err)
+		}
+		_, err := ReadCommitted(path, walUnitPageSize)
+		return err
+	}
+
+	// Bitrot inside the second record body: fully present bytes fail
+	// validation, so recovery must fail closed with the record offset.
+	if err := corruptAt(secondOffset + 30); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("mid-file corruption: got %v, want ErrCorrupt", err)
+	} else if want := fmt.Sprintf("offset %d", secondOffset); !strings.Contains(err.Error(), want) {
+		t.Fatalf("mid-file corruption error %q lacks %q", err, want)
+	}
+
+	// Bitrot inside the first record body pins the same contract at offset 0.
+	if err := corruptAt(30); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("first-record corruption: got %v, want ErrCorrupt", err)
+	} else if !strings.Contains(err.Error(), "offset 0") {
+		t.Fatalf("first-record corruption error %q lacks offset 0", err)
+	}
+}
+
+func TestWriter_Truncate_ReopenFailureKeepsRebuilt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "reopen-fail.wal")
+	// The first two opens (initial + tmp sidecar) behave normally; every
+	// later open — the post-rename reopen — fails with a permission error.
+	calls := 0
+	seam := func(path string, flag int, perm os.FileMode) (*os.File, error) {
+		calls++
+		if calls <= 2 {
+			return os.OpenFile(path, flag, perm)
+		}
+		return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrPermission}
+	}
+	writer, err := OpenWriter(path, walUnitPageSize, true, seam)
+	if err != nil {
+		t.Fatalf("OpenWriter failed: %v", err)
+	}
+	metas := make(map[uint64][]byte)
+	for _, transactionID := range []uint64{61, 62, 63} {
+		pages := []PageEntry{{Pgid: transactionID, Overflow: 0, Bytes: fillBytes(walUnitPageSize, byte(transactionID))}}
+		metas[transactionID] = fillBytes(walUnitPageSize, byte(transactionID))
+		if err := writer.Append(transactionID, pages); err != nil {
+			t.Fatalf("Append failed: %v", err)
+		}
+		if err := writer.Commit(transactionID, metas[transactionID]); err != nil {
+			t.Fatalf("Commit failed: %v", err)
+		}
+	}
+
+	// The rename succeeded, so the rebuilt log is the live file; the failed
+	// reopen must keep it (forensics) and hint at uid/mode for the
+	// permission failure instead of deleting anything.
+	err = writer.Truncate(62)
+	if err == nil {
+		t.Fatalf("Truncate with failing reopen: got nil error, want failure")
+	} else if !strings.Contains(err.Error(), "check uid/mode") {
+		t.Fatalf("reopen error %q lacks the uid/mode hint", err)
+	}
+	var want []byte
+	keptPages := []PageEntry{{Pgid: 63, Overflow: 0, Bytes: fillBytes(walUnitPageSize, byte(63))}}
+	want = appendFrame(want, 63, keptPages)
+	want = appendCommit(want, 63, metas[63])
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read after failed reopen failed: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("live WAL after failed reopen differs: got %d bytes, want %d", len(got), len(want))
+	}
+
+	// The failed reopen broke the handle: further writes fail closed.
+	if err := writer.Append(64, keptPages); !errors.Is(err, berrors.ErrDatabaseNotOpen) {
+		t.Fatalf("Append after failed reopen: got %v, want ErrDatabaseNotOpen", err)
+	}
+}
+
+func TestWriter_SizeAndNeedsCheckpoint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "size.wal")
+	writer, err := OpenWriter(path, walUnitPageSize, true, nil)
+	if err != nil {
+		t.Fatalf("OpenWriter failed: %v", err)
+	}
+
+	if size, err := writer.Size(); err != nil {
+		t.Fatalf("Size on empty WAL failed: %v", err)
+	} else if size != 0 {
+		t.Fatalf("Size on empty WAL = %d, want 0", size)
+	}
+	if needs, err := writer.NeedsCheckpoint(1); err != nil {
+		t.Fatalf("NeedsCheckpoint on empty WAL failed: %v", err)
+	} else if needs {
+		t.Fatalf("NeedsCheckpoint(1) on empty WAL = true, want false")
+	}
+
+	pages := []PageEntry{{Pgid: 3, Overflow: 0, Bytes: fillBytes(walUnitPageSize, 0x11)}}
+	if err := writer.Append(71, pages); err != nil {
+		t.Fatalf("Append failed: %v", err)
+	}
+	if err := writer.Commit(71, fillBytes(walUnitPageSize, 0x51)); err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+	if size, err := writer.Size(); err != nil {
+		t.Fatalf("Size failed: %v", err)
+	} else if info, statErr := os.Stat(path); statErr != nil {
+		t.Fatalf("stat failed: %v", statErr)
+	} else if size != uint64(info.Size()) || size == 0 {
+		t.Fatalf("Size = %d, file size = %d", size, info.Size())
+	}
+	// Tiny thresholds stand in for real GiB-scale limits: any positive
+	// record trips threshold 1, while an absurd threshold stays quiet.
+	if needs, err := writer.NeedsCheckpoint(1); err != nil {
+		t.Fatalf("NeedsCheckpoint failed: %v", err)
+	} else if !needs {
+		t.Fatalf("NeedsCheckpoint(1) after one commit = false, want true")
+	}
+	if needs, err := writer.NeedsCheckpoint(1 << 62); err != nil {
+		t.Fatalf("NeedsCheckpoint failed: %v", err)
+	} else if needs {
+		t.Fatalf("NeedsCheckpoint(huge) = true, want false")
+	}
+
+	var nilWriter *Writer
+	if _, err := nilWriter.Size(); !errors.Is(err, berrors.ErrDatabaseNotOpen) {
+		t.Fatalf("nil Size: got %v, want ErrDatabaseNotOpen", err)
+	}
+	if _, err := nilWriter.NeedsCheckpoint(1); !errors.Is(err, berrors.ErrDatabaseNotOpen) {
+		t.Fatalf("nil NeedsCheckpoint: got %v, want ErrDatabaseNotOpen", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if _, err := writer.Size(); !errors.Is(err, berrors.ErrDatabaseNotOpen) {
+		t.Fatalf("closed Size: got %v, want ErrDatabaseNotOpen", err)
 	}
 }
 

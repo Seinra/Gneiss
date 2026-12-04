@@ -9,13 +9,16 @@
 package gneiss
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
+	berrors "github.com/Seinra/gneiss/errors"
 	"github.com/Seinra/gneiss/internal/wal"
 )
 
@@ -425,7 +428,275 @@ func TestR1WAL_CheckpointRejectsActiveWriter(t *testing.T) {
 	}
 }
 
-// TestR1WAL_FailedOpenPreservesWAL proves the R3-001 fix: a failed write-mode
+// TestR1WAL_CheckpointKeepsPostMarkTail pins the snapshot-vs-truncate
+// ordering deterministically: records committed after the mark snapshot stay
+// in the WAL, while everything at or below the mark is dropped. The mark
+// advances on every writer begin, so a refresher begin/rollback fixes the
+// snapshot and a later commit lands past it.
+func TestR1WAL_CheckpointKeepsPostMarkTail(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tail.db")
+	db, err := Open(path, 0o600, nil)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		_, err := tx.CreateBucketIfNotExists([]byte(r1BucketName))
+		return err
+	}); err != nil {
+		t.Fatalf("bucket setup failed: %v", err)
+	}
+	for _, key := range []string{"a", "b"} {
+		if err := db.Update(func(tx *Tx) error {
+			return tx.Bucket([]byte(r1BucketName)).Put([]byte(key), []byte("v"))
+		}); err != nil {
+			t.Fatalf("commit %s failed: %v", key, err)
+		}
+	}
+
+	// Fix the snapshot at the first two commits.
+	refresher, err := db.Begin(true)
+	if err != nil {
+		t.Fatalf("begin failed: %v", err)
+	}
+	if err := refresher.Rollback(); err != nil {
+		t.Fatalf("rollback failed: %v", err)
+	}
+	// This commit lands past the snapshot.
+	if err := db.Update(func(tx *Tx) error {
+		return tx.Bucket([]byte(r1BucketName)).Put([]byte("c"), []byte("v"))
+	}); err != nil {
+		t.Fatalf("commit c failed: %v", err)
+	}
+
+	walPath := path + ".wal"
+	before, err := wal.ReadCommitted(walPath, db.pageSize)
+	if err != nil {
+		t.Fatalf("ReadCommitted before checkpoint failed: %v", err)
+	}
+	if len(before) != 4 {
+		t.Fatalf("WAL holds %d records before checkpoint, want 4 (setup + a + b + c)", len(before))
+	}
+	if err := db.CheckpointWAL(); err != nil {
+		t.Fatalf("CheckpointWAL failed: %v", err)
+	}
+	after, err := wal.ReadCommitted(walPath, db.pageSize)
+	if err != nil {
+		t.Fatalf("ReadCommitted after checkpoint failed: %v", err)
+	}
+	if len(after) != 1 || after[0].TransactionID != before[3].TransactionID {
+		t.Fatalf("want only post-mark record %d after checkpoint, got %+v", before[3].TransactionID, after)
+	}
+	for _, key := range []string{"a", "b", "c"} {
+		if got := r1Get(t, db, key); got != "v" {
+			t.Fatalf("%s = %q, want %q", key, got, "v")
+		}
+	}
+}
+
+// TestR1WAL_CheckpointConcurrentBarrier pins R3-003: concurrent
+// CheckpointWAL calls on one idle handle are supported (snapshot under
+// metalock, truncate on the leaf writer mutex, never the writer lock). All
+// checkpointers must succeed, and exactly the post-mark tail must remain:
+// concurrent truncates serialize on the writer mutex without losing durable
+// data.
+//
+// Honest scope: the barrier covers checkpoint-vs-checkpoint only. A
+// checkpoint overlapping a closing writer is excluded by design: Tx.close
+// clears db.rwtx without metalock (pre-existing split discipline; the
+// writer-side fix lives in tx.go, outside this task's edit surfaces), so
+// -race flags that overlap. The active-writer decision itself stays
+// single-threaded (TestR1WAL_CheckpointRejectsActiveWriter), ordering is
+// pinned by TestR1WAL_CheckpointKeepsPostMarkTail, and the allowed lock
+// order (metalock -> writer.mutex, never rwlock) is documented on
+// CheckpointWAL.
+func TestR1WAL_CheckpointConcurrentBarrier(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "barrier.db")
+	db, err := Open(path, 0o600, nil)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	defer db.Close()
+	r1PutBaseline(t, db)
+
+	// Grow the WAL with no checkpointers running: ten commits leave the
+	// mark one behind the tip (every begin marks the then-current meta).
+	const writerCommits = 10
+	for i := 0; i < writerCommits; i++ {
+		key := fmt.Sprintf("bk-%02d", i)
+		if err := db.Update(func(tx *Tx) error {
+			return tx.Bucket([]byte(r1BucketName)).Put([]byte(key), []byte("v"))
+		}); err != nil {
+			t.Fatalf("writer commit %d failed: %v", i, err)
+		}
+	}
+
+	// Barrier: every checkpointer races on the same idle handle.
+	const spinners = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var resultsMu sync.Mutex
+	var results []error
+	for s := 0; s < spinners; s++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			err := db.CheckpointWAL()
+			resultsMu.Lock()
+			results = append(results, err)
+			resultsMu.Unlock()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	for _, err := range results {
+		if err != nil {
+			t.Fatalf("concurrent CheckpointWAL on idle handle: got %v, want nil", err)
+		}
+	}
+
+	// Exactly the post-mark tip record survives the concurrent truncates.
+	walPath := path + ".wal"
+	after, err := wal.ReadCommitted(walPath, db.pageSize)
+	if err != nil {
+		t.Fatalf("ReadCommitted after barrier failed: %v", err)
+	}
+	if len(after) != 1 {
+		t.Fatalf("WAL holds %d records after concurrent checkpoint, want exactly the tip", len(after))
+	}
+	if got := r1Get(t, db, r1BaselineKey); got != r1BaselineValue {
+		t.Fatalf("baseline after barrier = %q, want %q", got, r1BaselineValue)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+	reopened, err := Open(path, 0o600, nil)
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer reopened.Close()
+	for i := 0; i < writerCommits; i++ {
+		if got := r1Get(t, reopened, fmt.Sprintf("bk-%02d", i)); got != "v" {
+			t.Fatalf("bk-%02d = %q, want %q (checkpoint discarded durable data)", i, got, "v")
+		}
+	}
+}
+
+// TestR1WAL_DoubleOpenEarlyClose pins the same-process open/remove gate
+// with no code change: flock serializes two write-mode opens of one file,
+// so the second Open blocks until the first handle closes early. The
+// blocked open must then succeed (a blocked open never touches the
+// refcount), and the last clean close must remove the sidecar
+// (refcount + hadWAL/errs/openCount gate).
+func TestR1WAL_DoubleOpenEarlyClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dbl.db")
+	db1, err := Open(path, 0o600, nil)
+	if err != nil {
+		t.Fatalf("first open failed: %v", err)
+	}
+	r1PutBaseline(t, db1)
+	walPath := path + ".wal"
+
+	opened := make(chan *DB, 1)
+	openErr := make(chan error, 1)
+	go func() {
+		db2, err := Open(path, 0o600, &Options{Timeout: 30 * time.Second})
+		if err != nil {
+			openErr <- err
+			return
+		}
+		opened <- db2
+	}()
+	// Let the second open block on flock, then close early to release it.
+	time.Sleep(300 * time.Millisecond)
+	if err := db1.Close(); err != nil {
+		t.Fatalf("early close failed: %v", err)
+	}
+	var db2 *DB
+	select {
+	case err := <-openErr:
+		t.Fatalf("second open failed: %v", err)
+	case db2 = <-opened:
+	case <-time.After(30 * time.Second):
+		t.Fatal("second open never unblocked after early close")
+	}
+
+	// db2 opened after the baseline commit, so it sees it; db2 is writable.
+	if got := r1Get(t, db2, r1BaselineKey); got != r1BaselineValue {
+		t.Fatalf("baseline = %q, want %q", got, r1BaselineValue)
+	}
+	if err := db2.Update(func(tx *Tx) error {
+		return tx.Bucket([]byte(r1BucketName)).Put([]byte("k2"), []byte("v2"))
+	}); err != nil {
+		t.Fatalf("post-open commit failed: %v", err)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatalf("second close failed: %v", err)
+	}
+	if _, err := os.Stat(walPath); !os.IsNotExist(err) {
+		t.Fatalf("sidecar must be removed after the last clean close, stat err = %v", err)
+	}
+
+	reopened, err := Open(path, 0o600, nil)
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer reopened.Close()
+	if got := r1Get(t, reopened, r1BaselineKey); got != r1BaselineValue {
+		t.Fatalf("baseline after reopen = %q, want %q", got, r1BaselineValue)
+	}
+	if got := r1Get(t, reopened, "k2"); got != "v2" {
+		t.Fatalf("k2 after reopen = %q, want %q", got, "v2")
+	}
+}
+
+// TestR1WAL_ReplayMaxSizeReached pins R3-005 deterministically in the
+// normal suite (no gofail): WAL replay that must grow the data file past
+// MaxSize fails closed with ErrMaxSizeReached out of growForReplay, and the
+// failed open preserves the sidecar for the operator. The mapping-growth
+// real path stays failpoint-only (no markers added here).
+func TestR1WAL_ReplayMaxSizeReached(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "maxsize.db")
+	db, err := Open(path, 0o600, nil)
+	if err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	pageSize := db.pageSize
+	r1PutBaseline(t, db)
+	if err := db.Close(); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+
+	// Plant a WAL record past a tiny MaxSize: one page at pgid 2^20 needs
+	// ~4GiB with 4KiB pages, far above the 1MiB limit below.
+	walPath := path + ".wal"
+	planter, err := wal.OpenWriter(walPath, pageSize, true, nil)
+	if err != nil {
+		t.Fatalf("plant open failed: %v", err)
+	}
+	const plantedTxid = uint64(1) << 40
+	const hugePgid = uint64(1) << 20
+	if err := planter.Append(plantedTxid, []wal.PageEntry{{Pgid: hugePgid, Bytes: make([]byte, pageSize)}}); err != nil {
+		t.Fatalf("plant append failed: %v", err)
+	}
+	if err := planter.Commit(plantedTxid, make([]byte, pageSize)); err != nil {
+		t.Fatalf("plant commit failed: %v", err)
+	}
+	if err := planter.Close(); err != nil {
+		t.Fatalf("plant close failed: %v", err)
+	}
+
+	if _, err := Open(path, 0o600, &Options{MaxSize: 1 << 20}); !errors.Is(err, berrors.ErrMaxSizeReached) {
+		t.Fatalf("reopen past MaxSize: got %v, want ErrMaxSizeReached", err)
+	}
+	// The failed open must preserve the sidecar: it may hold the only
+	// durable copy of pending commits.
+	if _, err := os.Stat(walPath); err != nil {
+		t.Fatalf("planted WAL was deleted by failed open: %v", err)
+	}
+}
+
 // open (here: corrupt sidecar) must NOT delete the WAL — it may hold the
 // only durable copy of pending commits. The operator retries and replays.
 func TestR1WAL_FailedOpenPreservesWAL(t *testing.T) {
