@@ -1105,7 +1105,9 @@ func TestE2FTSSearchQBoundaries(t *testing.T) {
 
 func TestE2FTSSpanishInherits(t *testing.T) {
 	// Choke point unico: ftsTokenize alimenta FTSIndex/FTSSearch y FTSSearchQ
-	// (e2.go:810 hereda via ftsTokenizeAll); sin cambio logico en e2.go.
+	// (e2.go ftsTokenizeAll delega en ftsTokenize); FTSSearchQ ademas replica
+	// el fail-closed de version de fts.go (mismatch → ErrNeedsReindex), por lo
+	// que el query path si verifica version.
 	db := openE2TestDB(t)
 	if err := db.Update(func(tx *Tx) error {
 		if err := tx.CreateFTSIndex([]byte("docs")); err != nil {
