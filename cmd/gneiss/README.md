@@ -522,20 +522,20 @@ Flags:
       --cpuprofile string
       --fill-percent float      (default 0.5)
       --freelist-type string      freelist backend: array|hashmap (default "array")
-      --gobench-output
-  -h, --help                    help for bench
+      --gobench-output[=true|false]
+  -h, --help[=true|false]             help for bench
       --initial-mmap-size int   Set initial mmap size in bytes for database file.
       --key-size int            (default 8)
       --last-n int              (default 20)
       --memprofile string
-      --no-sync
-      --page-size int           Set page size in bytes. (default 16384)
+      --no-sync[=true|false]
+      --page-size int           Set page size in bytes. (default os.Getpagesize())
       --path string
       --profile-mode string     (default "rw")
       --read-mode string        (default "seq")
       --session-id uint
       --value-size int          (default 32)
-      --work
+      --work[=true|false]
       --write-mode string       (default "seq")
 ```
 
