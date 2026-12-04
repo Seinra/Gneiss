@@ -517,6 +517,7 @@ Usage:
 Flags:
       --batch-size int          (default 0)
       --blockprofile string
+      --concurrent-readers int
       --count int               (default 1000)
       --cpuprofile string
       --fill-percent float      (default 0.5)
@@ -525,12 +526,14 @@ Flags:
   -h, --help                    help for bench
       --initial-mmap-size int   Set initial mmap size in bytes for database file.
       --key-size int            (default 8)
+      --last-n int              (default 20)
       --memprofile string
       --no-sync
       --page-size int           Set page size in bytes. (default 16384)
       --path string
       --profile-mode string     (default "rw")
       --read-mode string        (default "seq")
+      --session-id uint
       --value-size int          (default 32)
       --work
       --write-mode string       (default "seq")
