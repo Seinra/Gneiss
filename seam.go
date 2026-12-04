@@ -62,6 +62,8 @@ func (tx *Tx) RegistryUpsert(bucket, key, val []byte) error {
 // it into the next value, and writes it back inside the ongoing tx
 // (single attempt, no retry: base == cur by construction, conflict policy
 // lives in updateFn — return ErrCASConflict to abort the outer tx).
+// updateFn must not retain or alias cur/next slices outside the tx (same
+// mmap rule as SeamScan: slices are valid only inside the tx).
 // Fail-closed: missing bucket → ErrBucketNotFound.
 func (tx *Tx) RegistryUpsertMerge(bucket, key []byte, updateFn func(cur []byte) (next []byte, err error)) error {
 	bkt := tx.Bucket(bucket)

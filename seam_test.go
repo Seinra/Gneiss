@@ -44,7 +44,19 @@ func TestSeamRegistryUpsertScan(t *testing.T) {
 	}))
 	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
 		return tx.RegistryUpsertMerge(gneiss.SeamRegistryBucket, []byte("svc/b"), func(cur []byte) ([]byte, error) {
-			return []byte("v1"), nil
+			if len(cur) == 0 {
+				return []byte("v1"), nil
+			}
+			return append(append([]byte(nil), cur...), []byte("+v2")...), nil
+		})
+	}))
+	// Second merge must observe the first write (read-modify-write, not fixed value).
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		return tx.RegistryUpsertMerge(gneiss.SeamRegistryBucket, []byte("svc/b"), func(cur []byte) ([]byte, error) {
+			if len(cur) == 0 {
+				return []byte("v1"), nil
+			}
+			return append(append([]byte(nil), cur...), []byte("+v2")...), nil
 		})
 	}))
 
@@ -52,11 +64,12 @@ func TestSeamRegistryUpsertScan(t *testing.T) {
 		seq, err := tx.SeamScan(gneiss.SeamRegistryBucket, []byte("svc/"))
 		require.NoError(t, err)
 		var keys []string
+		want := map[string]string{"svc/a": "v1", "svc/b": "v1+v2"}
 		for kv := range seq {
 			keys = append(keys, string(kv.K))
 			// Slices alias mmap: copy before use outside tx is caller duty;
 			// here we only record strings inside the iteration.
-			require.True(t, bytes.Equal(kv.V, []byte("v1")))
+			require.Equal(t, want[string(kv.K)], string(kv.V))
 		}
 		require.Equal(t, []string{"svc/a", "svc/b"}, keys)
 		return nil
