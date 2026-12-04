@@ -191,7 +191,20 @@ func TestVacuumInPlaceMatrix(t *testing.T) {
 			require.NoError(t, err)
 			assertKeepIntact(t, db, keep)
 			checkClean(t, db)
-			require.Equal(t, 0, db.Stats().PendingPageN)
+			// The post-swap probe is a real commit, so its own freed pages
+			// camp as pending (steady state: every commit leaves its residue
+			// until the next write). Pin the bound relatively: probe residue
+			// drains on the next write instead of accumulating, and the
+			// drained pages show up as free.
+			post := db.Stats()
+			require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+				return tx.Bucket([]byte("keep")).Put([]byte("drain"), []byte("x"))
+			}))
+			drained := db.Stats()
+			require.LessOrEqual(t, drained.PendingPageN, post.PendingPageN,
+				"probe residue must drain on the next write, not accumulate")
+			require.GreaterOrEqual(t, drained.FreePageN, post.FreePageN,
+				"drained probe pages must show up as free")
 		})
 	}
 }
@@ -253,4 +266,22 @@ func TestVacuumInPlaceCleansTemp(t *testing.T) {
 			require.Zero(t, fi.Size())
 		}
 	}
+	// WAL boundary: the sidecar is either absent or truncated to zero.
+	walFi, walErr := os.Stat(path + ".wal")
+	if walErr != nil {
+		require.True(t, os.IsNotExist(walErr), "unexpected WAL stat error: %v", walErr)
+	} else {
+		require.Zero(t, walFi.Size(), "vacuum must leave a zero-size WAL")
+	}
+	// (a) v1 pin: the post-swap writability probe committed inside
+	// vacuum, so a plain Update must succeed afterwards.
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		kb := tx.Bucket([]byte("keep"))
+		require.NotNil(t, kb)
+		return kb.Put([]byte("post-vacuum"), []byte("writable"))
+	}))
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		require.Equal(t, "writable", string(tx.Bucket([]byte("keep")).Get([]byte("post-vacuum"))))
+		return nil
+	}))
 }

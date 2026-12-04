@@ -3,7 +3,9 @@ package failpoint
 import (
 	crand "crypto/rand"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -381,6 +383,69 @@ func TestTx_Rollback_Freelist(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, beforeFreelistPgids, afterFreelistPgids)
+}
+
+// TestFailpoint_VacuumCopyError pins the vacuum VerifyAfterCopy gate: an
+// injected copy failure must fail closed — the live file is never
+// truncated, the temp backup is retained, and the error cites the retained
+// backup path for recovery.
+func TestFailpoint_VacuumCopyError(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "vac.db")
+	db, err := gneiss.Open(dbPath, 0600, nil)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		bkt, cerr := tx.CreateBucket([]byte("data"))
+		if cerr != nil {
+			return cerr
+		}
+		for i := 0; i < 10; i++ {
+			if cerr := bkt.Put([]byte(fmt.Sprintf("k%02d", i)), []byte(fmt.Sprintf("v%02d", i))); cerr != nil {
+				return cerr
+			}
+		}
+		return nil
+	}))
+	before, err := os.Stat(dbPath)
+	require.NoError(t, err)
+
+	require.NoError(t, gofail.Enable("vacuumCopyError", `return("injected copy failure")`))
+	defer func() { _ = gofail.Disable("vacuumCopyError") }()
+
+	vacErr := db.VacuumInPlace(false)
+	require.Error(t, vacErr)
+	require.ErrorContains(t, vacErr, ".gneiss-vacuum-")
+
+	require.NoError(t, gofail.Disable("vacuumCopyError"))
+
+	// The temp backup is retained on copy failure (recovery path).
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var retained string
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".gneiss-vacuum-") && !strings.HasSuffix(e.Name(), ".wal") {
+			retained = e.Name()
+		}
+	}
+	require.NotEmpty(t, retained, "failed vacuum must retain the temp backup, dir: %v", entries)
+	require.ErrorContains(t, vacErr, retained, "error must cite the retained backup path")
+
+	// No shrink: the live file keeps its pre-vacuum size...
+	after, err := os.Stat(dbPath)
+	require.NoError(t, err)
+	require.Equal(t, before.Size(), after.Size(), "failed vacuum must not truncate the live file")
+
+	// ...and its content intact.
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		bkt := tx.Bucket([]byte("data"))
+		require.NotNil(t, bkt)
+		for i := 0; i < 10; i++ {
+			require.Equal(t, fmt.Sprintf("v%02d", i), string(bkt.Get([]byte(fmt.Sprintf("k%02d", i)))))
+		}
+		return nil
+	}))
 }
 
 func idToBytes(id int) []byte {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 
@@ -242,6 +243,217 @@ func TestE2VacuumInPlaceContext(t *testing.T) {
 		}
 		if got := e2Get(t, db, "k"); !bytes.Equal(got, []byte("v")) {
 			t.Fatalf("k = %q, want %q", got, "v")
+		}
+	})
+}
+
+// TestVacuumProbeWrite pins the post-swap writability probe (vacuum.go):
+// a sentinel bucket/key is committed and removed in one write tx built
+// under the caller's held writer lock, leaving no probe residue and the
+// lock balanced on every path.
+func TestVacuumProbeWrite(t *testing.T) {
+	t.Run("commits-and-cleans-up", func(t *testing.T) {
+		db := openE2TestDB(t)
+		db.rwlock.Lock()
+		err := db.vacuumProbeWrite("probe-test-backup")
+		db.rwlock.Unlock()
+		if err != nil {
+			t.Fatalf("probe: %v", err)
+		}
+		if err := db.View(func(tx *Tx) error {
+			if tx.Bucket([]byte(vacuumProbeBucket)) != nil {
+				return fmt.Errorf("probe bucket %q survived the probe commit", vacuumProbeBucket)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("view: %v", err)
+		}
+		if err := db.Update(func(tx *Tx) error {
+			return tx.Bucket([]byte("e2data")).Put([]byte("after-probe"), []byte("writable"))
+		}); err != nil {
+			t.Fatalf("update after probe: %v", err)
+		}
+		if got := e2Get(t, db, "after-probe"); !bytes.Equal(got, []byte("writable")) {
+			t.Fatalf("after-probe = %q, want %q", got, "writable")
+		}
+	})
+	t.Run("read-only-fail-closed", func(t *testing.T) {
+		db := openE2TestDB(t)
+		db.readOnly = true
+		db.rwlock.Lock()
+		err := db.vacuumProbeWrite("probe-test-backup")
+		db.rwlock.Unlock()
+		db.readOnly = false
+		if !errors.Is(err, berrors.ErrDatabaseReadOnly) {
+			t.Fatalf("err = %v, want database-read-only", err)
+		}
+		// Pre-touch refusal: nothing was mapped down and no backup was
+		// retained, so no backup path is cited (citation marks the
+		// recovery path, used once the mapping may be torn).
+		if err != nil && strings.Contains(err.Error(), "probe-test-backup") {
+			t.Fatalf("read-only refusal must not cite a backup path, got: %v", err)
+		}
+	})
+}
+
+// TestE2VacuumWALBoundary pins the post-vacuum WAL boundary on both the
+// v1 and ctx paths: the safe point equals the meta txid and the sidecar
+// is truncated to zero (extends the CleansTemp invariant, which only sees
+// the file). The ctx subtest additionally pins (a): Update succeeds
+// post-vacuum on the e2 path (the v1 Update pin lives in CleansTemp).
+func TestE2VacuumWALBoundary(t *testing.T) {
+	for _, useCtx := range []bool{false, true} {
+		name := "v1"
+		if useCtx {
+			name = "ctx"
+		}
+		t.Run(name, func(t *testing.T) {
+			db := openE2TestDB(t)
+			if err := db.Update(func(tx *Tx) error {
+				return tx.Bucket([]byte("e2data")).Put([]byte("k"), []byte("v"))
+			}); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+			var verr error
+			if useCtx {
+				verr = db.VacuumInPlaceContext(context.Background(), false, nil)
+			} else {
+				verr = db.VacuumInPlace(false)
+			}
+			if verr != nil {
+				t.Fatalf("vacuum: %v", verr)
+			}
+			if db.wal == nil {
+				t.Fatal("seed guard: WAL expected with default options")
+			}
+			if got, want := db.wal.SafeUpTo(), uint64(db.meta().Txid()); got != want {
+				t.Fatalf("SafeUpTo %d, want meta txid %d", got, want)
+			}
+			fi, serr := os.Stat(db.Path() + walFileSuffix)
+			if serr != nil {
+				t.Fatalf("wal stat: %v", serr)
+			}
+			if fi.Size() != 0 {
+				t.Fatalf("WAL size %d, want 0 post-vacuum", fi.Size())
+			}
+			if useCtx {
+				if err := db.Update(func(tx *Tx) error {
+					return tx.Bucket([]byte("e2data")).Put([]byte("post"), []byte("writable"))
+				}); err != nil {
+					t.Fatalf("update after ctx vacuum: %v", err)
+				}
+				if got := e2Get(t, db, "post"); !bytes.Equal(got, []byte("writable")) {
+					t.Fatalf("post = %q, want %q", got, "writable")
+				}
+			}
+		})
+	}
+}
+
+// TestVacuumVerifyCopiedBytes pins the VerifyAfterCopy gate directly:
+// a short copy and a torn copy both fail closed (no Truncate happens
+// here — the helper only reports; the caller truncates after a nil
+// return), and an empty size is refused. The helper compares the live
+// file against the backup AFTER the copy loop overwrote it, so each case
+// stages that state first with db.ops.writeAt (the exact primitive the
+// production loop uses). The staged DBs are never read afterwards — only
+// closed by cleanup. Deterministic, no failpoint.
+func TestVacuumVerifyCopiedBytes(t *testing.T) {
+	setup := func(t *testing.T) (*DB, string, int64) {
+		t.Helper()
+		db := openE2TestDB(t)
+		if err := db.Update(func(tx *Tx) error {
+			return tx.Bucket([]byte("e2data")).Put([]byte("k"), []byte("v"))
+		}); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		tmpPath, _, err := db.compactToTemp()
+		if err != nil {
+			t.Fatalf("compactToTemp: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Remove(tmpPath)
+			_ = os.Remove(tmpPath + walFileSuffix)
+		})
+		size, err := vacuumImageSize(tmpPath)
+		if err != nil {
+			t.Fatalf("image size: %v", err)
+		}
+		if size == 0 {
+			t.Fatal("seed guard: compacted image is empty")
+		}
+		return db, tmpPath, size
+	}
+	stageCopy := func(t *testing.T, db *DB, tmpF *os.File, size int64) {
+		t.Helper()
+		buf := make([]byte, 1<<20)
+		var off int64
+		for off < size {
+			n := min(int64(len(buf)), size-off)
+			if _, err := tmpF.ReadAt(buf[:n], off); err != nil {
+				t.Fatalf("stage read: %v", err)
+			}
+			if _, err := db.ops.writeAt(buf[:n], off); err != nil {
+				t.Fatalf("stage write: %v", err)
+			}
+			off += n
+		}
+	}
+	t.Run("clean-copy-verifies", func(t *testing.T) {
+		db, tmpPath, size := setup(t)
+		tmpF, err := os.Open(tmpPath)
+		if err != nil {
+			t.Fatalf("open tmp: %v", err)
+		}
+		defer func() { _ = tmpF.Close() }()
+		stageCopy(t, db, tmpF, size)
+		if err := vacuumVerifyCopiedBytes(db, tmpPath, size); err != nil {
+			t.Fatalf("verify clean copy: %v", err)
+		}
+	})
+	t.Run("short-image-fails-closed", func(t *testing.T) {
+		// Stage the full copy, then claim a bigger image: the re-read
+		// hits EOF on the backup. Deterministic short detection — a
+		// short-staged tail could coincide byte-wise (zero-grown
+		// regions), but a past-EOF re-read cannot.
+		db, tmpPath, size := setup(t)
+		tmpF, err := os.Open(tmpPath)
+		if err != nil {
+			t.Fatalf("open tmp: %v", err)
+		}
+		defer func() { _ = tmpF.Close() }()
+		stageCopy(t, db, tmpF, size)
+		err = vacuumVerifyCopiedBytes(db, tmpPath, size+4096)
+		if err == nil {
+			t.Fatal("verify short image = nil, want error")
+		}
+		if !bytes.Contains([]byte(err.Error()), []byte("read backup")) {
+			t.Fatalf("err = %q, want backup short-read failure", err.Error())
+		}
+	})
+	t.Run("torn-copy-fails-closed", func(t *testing.T) {
+		db, tmpPath, size := setup(t)
+		tmpF, err := os.Open(tmpPath)
+		if err != nil {
+			t.Fatalf("open tmp: %v", err)
+		}
+		defer func() { _ = tmpF.Close() }()
+		stageCopy(t, db, tmpF, size)
+		if _, err := db.ops.writeAt([]byte{0xFF}, 10); err != nil {
+			t.Fatalf("torn write: %v", err)
+		}
+		err = vacuumVerifyCopiedBytes(db, tmpPath, size)
+		if err == nil {
+			t.Fatal("verify torn copy = nil, want mismatch error")
+		}
+		if !bytes.Contains([]byte(err.Error()), []byte("mismatch")) {
+			t.Fatalf("err = %q, want mismatch", err.Error())
+		}
+	})
+	t.Run("empty-size-refused", func(t *testing.T) {
+		db, tmpPath, _ := setup(t)
+		if err := vacuumVerifyCopiedBytes(db, tmpPath, 0); err == nil {
+			t.Fatal("verify size 0 = nil, want refusal")
 		}
 	})
 }
