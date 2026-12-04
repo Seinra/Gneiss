@@ -72,7 +72,7 @@ type Bucket struct {
 	//
 	// NOTE (R3 follow-up landed in F1): Tx.Check decodes frames via
 	// DecodeBucketLeafPage, and surgeon/xray plus the page/inspect CLI via
-	// pagecodec.DecodeIfLeafPage (fail-closed).
+	// pagecodec.DecodeLeafFrameIfEncoded (fail-closed).
 	//
 	// This is non-persisted across transactions so it must be set in every Tx.
 	CompressLZ4 bool

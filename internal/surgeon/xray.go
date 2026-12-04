@@ -35,7 +35,7 @@ func (n XRay) traverse(stack []common.Pgid, visited map[common.Pgid]struct{}, ca
 	}
 	// Encoded leaves decode to a heap image so element iteration and the
 	// callback observe real keys and values; corrupt frames fail closed.
-	dp, _, derr := pagecodec.DecodeIfLeafPage(p, data)
+	dp, _, derr := pagecodec.DecodeLeafFrameIfEncoded(p, data)
 	if derr != nil {
 		return fmt.Errorf("failed decoding leaf frame (stack %v): %w", stack, derr)
 	}
