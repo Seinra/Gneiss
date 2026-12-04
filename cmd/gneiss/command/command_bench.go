@@ -67,7 +67,6 @@ type benchOptions struct {
 	lastN             int     // W2: number of keys per reverse last-N range. used by read-mode reverse and concurrent readers.
 	concurrentReaders int     // W13: number of concurrent last-N readers (0 disables concurrent path, 1-2 enables).
 	sessionID         uint64  // session prefix for 16B session+seq keys.
-	freelistType      string  // freelist backend: array|hashmap (dual-freelist bench, default array).
 }
 
 func (o *benchOptions) AddFlags(fs *pflag.FlagSet) {
@@ -91,7 +90,6 @@ func (o *benchOptions) AddFlags(fs *pflag.FlagSet) {
 	fs.IntVar(&o.lastN, "last-n", 20, "")
 	fs.IntVar(&o.concurrentReaders, "concurrent-readers", 0, "")
 	fs.Uint64Var(&o.sessionID, "session-id", 0, "")
-	fs.StringVar(&o.freelistType, "freelist-type", "array", "")
 }
 
 // createBenchTempPath reserves an unused temp path for the bench database.
@@ -127,12 +125,6 @@ func (o *benchOptions) Validate() error {
 
 	if o.lastN <= 0 {
 		return fmt.Errorf("last-n must be positive: %d", o.lastN)
-	}
-
-	switch o.freelistType {
-	case "array", "hashmap":
-	default:
-		return fmt.Errorf("invalid freelist type: %s", o.freelistType)
 	}
 
 	// The concurrent path is capped at 2 readers: one writer plus at most
@@ -218,7 +210,6 @@ func benchFunc(cmd *cobra.Command, options *benchOptions) error {
 	dbOptions := *gneiss.DefaultOptions
 	dbOptions.PageSize = options.pageSize
 	dbOptions.InitialMmapSize = options.initialMmapSize
-	dbOptions.FreelistType = gneiss.FreelistType(options.freelistType)
 	db, err := gneiss.Open(options.path, 0600, &dbOptions)
 	if err != nil {
 		return err

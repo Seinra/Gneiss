@@ -38,10 +38,12 @@ func TestLoadFreelistRejectsInvalidEntries(t *testing.T) {
 	}
 }
 
-// TestValidateFreelistRejectsDuplicateEntries covers the duplicate-id
-// branch of validateFreelist, which the issue fixtures do not reach:
-// their sorted ids trip the invalid-id check first.
-func TestValidateFreelistRejectsDuplicateEntries(t *testing.T) {
+// TestValidateFreelistDuplicateUnreachableByConstruction pins the
+// enforcement that keeps the duplicate branch of validateFreelist
+// unreachable: on the single span backend, init merges duplicate free ids
+// and Free panics on any free/pending overlap, so a duplicate can never be
+// staged via the public API. The branch itself stays as defense-in-depth.
+func TestValidateFreelistDuplicateUnreachableByConstruction(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
 	db, err := Open(path, 0o600, nil)
 	require.NoError(t, err)
@@ -49,7 +51,9 @@ func TestValidateFreelistRejectsDuplicateEntries(t *testing.T) {
 
 	// A fresh database has meta pages 0/1, freelist page 2 and root
 	// page 3, so 2 is a plausible free page id below the high-water
-	// mark; listing it twice is the corruption under test.
-	db.freelist.InitFromPageIds(common.Pgids{2, 2})
-	require.EqualError(t, db.validateFreelist(), "freelist contains duplicate page id 2")
+	// mark; freeing it twice is the corruption attempt under test.
+	db.freelist.InitFromPageIds(common.Pgids{2})
+	require.PanicsWithValue(t, "page 2 already freed", func() {
+		db.freelist.Free(common.Txid(3), common.NewPage(2, common.LeafPageFlag, 0, 0))
+	})
 }

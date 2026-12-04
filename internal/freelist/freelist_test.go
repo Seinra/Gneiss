@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"os"
 	"reflect"
 	"slices"
 	"sort"
@@ -16,9 +15,6 @@ import (
 
 	"github.com/Seinra/gneiss/internal/common"
 )
-
-// TestFreelistType is used as a env variable for test to indicate the backend type
-const TestFreelistType = "TEST_FREELIST_TYPE"
 
 // Ensure that a page is added to a transaction's freelist.
 func TestFreelist_free(t *testing.T) {
@@ -507,8 +503,8 @@ func TestFreelist_E2E_SerDe_HappyPath(t *testing.T) {
 	requirePages(t, loadFreeList, common.Pgids{3, 4, 5, 6, 8, 10, 11, 12}, common.Pgids{})
 }
 
-// tests the loading of a freelist against other implementations with various sizes
-func TestFreelist_E2E_SerDe_AcrossImplementations(t *testing.T) {
+// tests the loading of a freelist across sizes (single hashmap backend)
+func TestFreelist_E2E_SerDe_Sizes(t *testing.T) {
 	testSizes := []int{0, 1, 10, 100, 1000, math.MaxUint16, math.MaxUint16 + 1, math.MaxUint16 * 2}
 	for _, size := range testSizes {
 		t.Run(fmt.Sprintf("n=%d", size), func(t *testing.T) {
@@ -525,15 +521,9 @@ func TestFreelist_E2E_SerDe_AcrossImplementations(t *testing.T) {
 			p := common.LoadPage(buf)
 			freelist.Write(p)
 
-			for n, loadFreeList := range map[string]*txFreelist{
-				"hashmap": NewHashMapFreelist(),
-				"array":   NewArrayFreelist(),
-			} {
-				t.Run(n, func(t *testing.T) {
-					loadFreeList.Read(p)
-					requirePages(t, loadFreeList, expectedFreePgids, common.Pgids{})
-				})
-			}
+			loadFreeList := NewHashMapFreelist()
+			loadFreeList.Read(p)
+			requirePages(t, loadFreeList, expectedFreePgids, common.Pgids{})
 		})
 	}
 }
@@ -617,7 +607,6 @@ func Test_freelist_ReadIDs_and_getFreePageIDs(t *testing.T) {
 // must stay pending (safe, just not yet reusable).
 func TestReleaseBatch_CapPerCall(t *testing.T) {
 	backends := map[string]func() *txFreelist{
-		"array":   NewArrayFreelist,
 		"hashmap": NewHashMapFreelist,
 	}
 	for name, newFn := range backends {
@@ -649,7 +638,6 @@ func TestReleaseBatch_CapPerCall(t *testing.T) {
 // batched calls drain everything the legacy full sweep would release.
 func TestReleaseBatch_EventualFullRelease(t *testing.T) {
 	backends := map[string]func() *txFreelist{
-		"array":   NewArrayFreelist,
 		"hashmap": NewHashMapFreelist,
 	}
 	for name, newFn := range backends {
@@ -680,7 +668,6 @@ func TestReleaseBatch_EventualFullRelease(t *testing.T) {
 // released, while older pages still drain around the pinned window.
 func TestReleaseBatch_NothingVisibleToReadersReleased(t *testing.T) {
 	backends := map[string]func() *txFreelist{
-		"array":   NewArrayFreelist,
 		"hashmap": NewHashMapFreelist,
 	}
 	for name, newFn := range backends {
@@ -766,7 +753,6 @@ func TestReleaseBatch_NothingVisibleToReadersReleased(t *testing.T) {
 // (which only rebuilds the free set), and is never serialized by the codec.
 func TestReleaseBatch_CursorSurvivesReload(t *testing.T) {
 	backends := map[string]func() *txFreelist{
-		"array":   NewArrayFreelist,
 		"hashmap": NewHashMapFreelist,
 	}
 	for name, newFn := range backends {
@@ -828,7 +814,6 @@ func TestReleaseBatch_CursorSurvivesReload(t *testing.T) {
 // legacy drain-everything-eligible behavior in a single call.
 func TestReleaseBatch_KnobDefaultsAndOptOut(t *testing.T) {
 	for name, newFn := range map[string]func() *txFreelist{
-		"array":   NewArrayFreelist,
 		"hashmap": NewHashMapFreelist,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -858,19 +843,14 @@ func TestReleaseBatch_KnobDefaultsAndOptOut(t *testing.T) {
 	}
 }
 
-// newTestFreelist get the freelist type from env and initial the freelist
+// newTestFreelist returns the single supported freelist backend (hashmap).
 func newTestFreelist() *txFreelist {
-	if env := os.Getenv(TestFreelistType); env == "hashmap" {
-		return NewHashMapFreelist()
-	}
-
-	return NewArrayFreelist()
+	return NewHashMapFreelist()
 }
 
 func TestFreelist_InitAndReloadPanicOnUnsortedInput(t *testing.T) {
 	t.Cleanup(common.EnableVerifications(common.ENV_VERIFY_VALUE_ASSERT))
 	for name, newFn := range map[string]func() *txFreelist{
-		"array":   NewArrayFreelist,
 		"hashmap": NewHashMapFreelist,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -905,7 +885,6 @@ func TestFreelist_FreeAndPendingPages(t *testing.T) {
 
 func TestFreelist_InitEmptyClearsFreedCache(t *testing.T) {
 	for name, newFn := range map[string]func() *txFreelist{
-		"array":   NewArrayFreelist,
 		"hashmap": NewHashMapFreelist,
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -4,8 +4,8 @@
 // mid-commit via a child process that dies after the WAL commit record is
 // fsync'd but before the meta page is written → reopen replays without loss
 // of the last confirmed commit and without corruption; passive checkpoint
-// truncates the WAL outside the hot path. Matrix: sync × NoFreelistSync,
-// array × hashmap freelist backends.
+// truncates the WAL outside the hot path. Matrix: sync × NoFreelistSync
+// (single hashmap freelist backend).
 package gneiss
 
 import (
@@ -32,28 +32,23 @@ const (
 	r1CrashChildEnv = "GNEISS_R1_WAL_CRASH_CHILD"
 	r1CrashPathEnv  = "GNEISS_R1_WAL_CRASH_PATH"
 	r1CrashSyncEnv  = "GNEISS_R1_WAL_CRASH_NOFREELISTSYNC"
-	r1CrashListEnv  = "GNEISS_R1_WAL_CRASH_FREELIST"
 )
 
 type r1MatrixCase struct {
-	name            string
-	noFreelistSync  bool
-	freelistBackend FreelistType
+	name           string
+	noFreelistSync bool
 }
 
 func r1MatrixCases() []r1MatrixCase {
 	return []r1MatrixCase{
-		{name: "sync/array", noFreelistSync: false, freelistBackend: FreelistArrayType},
-		{name: "sync/hashmap", noFreelistSync: false, freelistBackend: FreelistMapType},
-		{name: "nofreelistsync/array", noFreelistSync: true, freelistBackend: FreelistArrayType},
-		{name: "nofreelistsync/hashmap", noFreelistSync: true, freelistBackend: FreelistMapType},
+		{name: "sync", noFreelistSync: false},
+		{name: "nofreelistsync", noFreelistSync: true},
 	}
 }
 
 func r1OpenOptions(testCase r1MatrixCase) *Options {
 	options := &Options{
 		NoFreelistSync: testCase.noFreelistSync,
-		FreelistType:   testCase.freelistBackend,
 	}
 	return options
 }
@@ -92,7 +87,7 @@ func r1Get(t *testing.T, db *DB, key string) string {
 }
 
 // TestR1WAL_RoundTrip proves write+commit with the WAL sidecar survives
-// close → reopen with data present, in every freelist mode.
+// close → reopen with data present, in every sync mode.
 func TestR1WAL_RoundTrip(t *testing.T) {
 	for _, testCase := range r1MatrixCases() {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -147,9 +142,6 @@ func TestR1WAL_CrashHelper(t *testing.T) {
 	if os.Getenv(r1CrashSyncEnv) == "1" {
 		options.NoFreelistSync = true
 	}
-	if os.Getenv(r1CrashListEnv) == string(FreelistMapType) {
-		options.FreelistType = FreelistMapType
-	}
 	db, err := Open(path, 0o600, options)
 	if err != nil {
 		t.Fatalf("child open failed: %v", err)
@@ -200,7 +192,6 @@ func TestR1WAL_KillMidCommit(t *testing.T) {
 			if testCase.noFreelistSync {
 				child.Env = append(child.Env, r1CrashSyncEnv+"=1")
 			}
-			child.Env = append(child.Env, r1CrashListEnv+"="+string(testCase.freelistBackend))
 			childOutput, childErr := child.CombinedOutput()
 			if childErr == nil {
 				t.Fatalf("child must die mid-commit, output: %s", childOutput)

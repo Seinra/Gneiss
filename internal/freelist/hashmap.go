@@ -118,12 +118,16 @@ func (f *hashMap) freeCount() int {
 }
 
 func (f *hashMap) freePageIds() common.Pgids {
-	count := f.freeCount()
-	if count == 0 {
+	// NOTE: enumeration must not assert the freePagesCount invariant (see
+	// freeCount). During load the maps are derived from untrusted disk data,
+	// so a mismatch means corruption — which validateFreelist rejects with
+	// an error. Asserting here would turn that rejection into a panic under
+	// BBOLT_VERIFY (see TestLoadFreelistRejectsInvalidEntries).
+	if len(f.forwardMap) == 0 {
 		return common.Pgids{}
 	}
 
-	m := make([]common.Pgid, 0, count)
+	m := make([]common.Pgid, 0, len(f.forwardMap))
 
 	startPageIds := make([]common.Pgid, 0, len(f.forwardMap))
 	for k := range f.forwardMap {

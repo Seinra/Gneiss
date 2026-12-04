@@ -44,15 +44,14 @@ New minor versions may add additional features to the API.
 
 Private fork of bbolt: same on-disk format (v1 readers ignore new
 buckets), plus additive Go APIs. Behavior is pinned by `seam_test.go`,
-`e2_test.go`, `cas_test.go` and the `BBOLT_VERIFY=all` suites in both
-freelist backends (`array`, `hashmap`).
+`e2_test.go`, `cas_test.go` and the `BBOLT_VERIFY=all` suite (single `hashmap` backend).
 
 | Area | What | Source |
 | --- | --- | --- |
 | E2 API v2 | Context-aware Tx, `SeekPrefix`/`All` iterators, FTS index, `PutAndIndex` | `e2.go` |
 | CAS | `UpdateCAS`, `CreateOnly`, `UpdateCASWithRetry`, `PutAutoKey` | `cas.go` |
 | Seam (Astrin T2b) | `registry` / `delivery_queue` / `idempotency` buckets: upsert, scan, enqueue, claim (`ErrCASConflict` on conflict) | `seam.go` |
-| Bench | `bench --freelist-type array\|hashmap` selects the freelist backend | `cmd/gneiss` |
+| Bench | `bench` (single `hashmap` backend) | `cmd/gneiss` |
 
 ## Table of Contents
 
