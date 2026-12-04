@@ -1102,3 +1102,71 @@ func TestE2FTSSearchQBoundaries(t *testing.T) {
 		}
 	})
 }
+
+func TestE2FTSSpanishInherits(t *testing.T) {
+	// Choke point unico: ftsTokenize alimenta FTSIndex/FTSSearch y FTSSearchQ
+	// (e2.go:810 hereda via ftsTokenizeAll); sin cambio logico en e2.go.
+	db := openE2TestDB(t)
+	if err := db.Update(func(tx *Tx) error {
+		if err := tx.CreateFTSIndex([]byte("docs")); err != nil {
+			return err
+		}
+		if err := tx.FTSIndex([]byte("docs"), 1, "correr"); err != nil {
+			return err
+		}
+		return tx.FTSIndex([]byte("docs"), 2, "canci\u00f3n")
+	}); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		res, err := tx.FTSSearchQ([]byte("docs"), FTSQuery{Any: []string{"corriendo"}})
+		if err != nil {
+			return err
+		}
+		if len(res) != 1 || res[0].RowID != 1 {
+			t.Fatalf("Any corriendo = %+v, want single rowid=1", res)
+		}
+		res, err = tx.FTSSearchQ([]byte("docs"), FTSQuery{Any: []string{"cancion"}})
+		if err != nil {
+			return err
+		}
+		if len(res) != 1 || res[0].RowID != 2 {
+			t.Fatalf("Any cancion = %+v, want single rowid=2", res)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("view: %v", err)
+	}
+}
+
+func TestE2FTSSearchQStaleVersionFailClosed(t *testing.T) {
+	// Pin fail-closed: FTSSearchQ debe verificar tokenizerVersion igual que
+	// FTSIndex/FTSSearch (fts.go). Sin la key → ErrNeedsReindex.
+	db := openE2TestDB(t)
+	if err := db.Update(func(tx *Tx) error {
+		if err := tx.CreateFTSIndex([]byte("docs")); err != nil {
+			return err
+		}
+		return tx.FTSIndex([]byte("docs"), 1, "hola mundo")
+	}); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		cfg := tx.Bucket([]byte("_fts_docs_cfg"))
+		if cfg == nil {
+			return errors.New("missing cfg")
+		}
+		return cfg.Delete([]byte("tokenizerVersion"))
+	}); err != nil {
+		t.Fatalf("delete version key: %v", err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		_, err := tx.FTSSearchQ([]byte("docs"), FTSQuery{Any: []string{"hola"}})
+		if !errors.Is(err, ErrNeedsReindex) {
+			t.Fatalf("err = %v, want ErrNeedsReindex", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("view: %v", err)
+	}
+}

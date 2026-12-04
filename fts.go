@@ -2,11 +2,14 @@ package gneiss
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
+	"unicode"
 
 	berrors "github.com/Seinra/gneiss/errors"
+	spanish "github.com/Seinra/gneiss/internal/stem/spanish"
 )
 
 // FTS E1 (S1+S2): índice invertido en buckets propios + API explícita.
@@ -19,16 +22,23 @@ import (
 //	_fts_<name>_docs/<rowid>  → doclen (nº de tokens del doc, uvarint;
 //	  clave = rowid en big-endian de 8 bytes)
 //	_fts_<name>_cfg           → "docs" (nº de docs, uvarint),
-//	                             "tokens" (nº total de tokens, uvarint)
+//	                             "tokens" (nº total de tokens, uvarint),
+//	                             "tokenizerVersion" ("snowball-es-v1")
 //
-// Tokenizer MVP estilo sqlrite: alfanumérico ASCII + lowercase, sin
-// stemming ni stopwords. LIMITACIÓN DOCUMENTADA: los bytes no-ASCII
-// (CJK, acentos) actúan como separadores, así que ese texto no produce
-// tokens y nunca matchea. Follow-up: tokenizer unicode.
+// Tokenizer unicode + Snowball español: segmenta por runas (range string),
+// conserva unicode.IsLetter/IsNumber, pliega con unicode.ToLower (acentos
+// intactos, nunca ASCII-fold antes de stemmear) y stemmea cada token con
+// internal/stem/spanish (Snowball vendoreado). CJK corre como tokens
+// (IsLetter los agrupa): DOCUMENTADO FUERA DE SCOPE — no hay claim de
+// calidad para CJK, solo garantía de no-crash. Sin stopwords.
 //
 // Ranking BM25 con k1=1.5 b=0.75 (valores sqlrite); la query es OR
 // (cualquier término suma) y el orden es score-desc/rowid-asc. Sin
-// posiciones, phrase ni highlight en el MVP (follow-up explícito).
+// posiciones, phrase ni highlight (follow-ups explícitos; stemming sí ON).
+//
+// Version-key-lite: _cfg guarda tokenizerVersion; FTSIndex/FTSSearch
+// fallan cerrado con ErrNeedsReindex ante mismatch (índice viejo sin
+// reindex). ReindexFTSClear vacía postings para re-agregar docs stemmeados.
 //
 // API explícita sin auto-trigger: el motor no toca el write path. La
 // aplicación escribe su dato con Bucket.Put y el índice con FTSIndex en
@@ -50,9 +60,20 @@ const (
 
 // Claves de configuración dentro del bucket _fts_<name>_cfg.
 var (
-	ftsCfgDocsKey   = []byte("docs")
-	ftsCfgTokensKey = []byte("tokens")
+	ftsCfgDocsKey             = []byte("docs")
+	ftsCfgTokensKey           = []byte("tokens")
+	ftsCfgTokenizerVersionKey = []byte("tokenizerVersion")
 )
+
+// ftsTokenizerVersion identifica el pipeline tokenizer+stemmer que produjo
+// los postings. Cambiar el pipeline exige bump + reindex (fail-closed).
+const ftsTokenizerVersion = "snowball-es-v1"
+
+// ErrNeedsReindex indica que el índice FTS fue creado con un tokenizer
+// distinto (o sin version-key) y debe reindexarse: llamar ReindexFTSClear
+// en tx de escritura y re-agregar los docs. Es fail-closed y NO es
+// retryable (reintentarlo sin reindexar devuelve el mismo error).
+var ErrNeedsReindex = errors.New("fts: tokenizer version mismatch: reindex required")
 
 // CreateFTSIndex valida el nombre y reserva los buckets del índice.
 // Es idempotente: si el índice ya existe no hace nada.
@@ -64,8 +85,12 @@ func (tx *Tx) CreateFTSIndex(name []byte) error {
 	if !tx.writable {
 		return berrors.ErrTxNotWritable
 	}
-	if _, _, _, err := ftsCreateBuckets(tx, name); err != nil {
+	if _, _, cfgBucket, err := ftsCreateBuckets(tx, name); err != nil {
 		return err
+	} else if cfgBucket.Get(ftsCfgTokenizerVersionKey) == nil && ftsCfgGet(cfgBucket, ftsCfgDocsKey) == 0 {
+		if err := cfgBucket.Put(ftsCfgTokenizerVersionKey, []byte(ftsTokenizerVersion)); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -84,6 +109,9 @@ func (tx *Tx) FTSIndex(name []byte, rowid uint64, text string) error {
 	terms, docs, cfg, err := ftsOpenBuckets(tx, name)
 	if err != nil {
 		return err
+	}
+	if string(cfg.Get(ftsCfgTokenizerVersionKey)) != ftsTokenizerVersion {
+		return ErrNeedsReindex
 	}
 
 	toks := ftsTokenize(text)
@@ -185,6 +213,9 @@ func (tx *Tx) FTSSearch(name []byte, query string) ([]FTSResult, error) {
 	terms, docs, cfg, err := ftsOpenBuckets(tx, name)
 	if err != nil {
 		return nil, err
+	}
+	if string(cfg.Get(ftsCfgTokenizerVersionKey)) != ftsTokenizerVersion {
+		return nil, ErrNeedsReindex
 	}
 
 	qtoks := ftsTokenize(query)
@@ -303,32 +334,94 @@ func (db *DB) FTSSearch(name []byte, query string) ([]FTSResult, error) {
 	return out, nil
 }
 
+// ReindexFTSClear vacía los postings del índice name (términos y docs) y
+// resetea los contadores, dejando tokenizerVersion en el valor vigente
+// para que el llamador re-agregue los docs ya stemmeados. Requiere tx de
+// escritura; índice inexistente → ErrBucketNotFound. No verifica versión
+// (es la vía de reparación ante ErrNeedsReindex): reutiliza Delete de
+// terms/docs y ftsCfgSet para docs/tokens.
+func (tx *Tx) ReindexFTSClear(name []byte) error {
+	if tx.db == nil {
+		return berrors.ErrTxClosed
+	}
+	if !tx.writable {
+		return berrors.ErrTxNotWritable
+	}
+	terms, docs, cfgBucket, err := ftsOpenBuckets(tx, name)
+	if err != nil {
+		return err
+	}
+	var termKeys [][]byte
+	if err := terms.ForEach(func(tokenKey, _ []byte) error {
+		termKeys = append(termKeys, cloneBytes(tokenKey))
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, tokenKey := range termKeys {
+		if err := terms.Delete(tokenKey); err != nil {
+			return err
+		}
+	}
+	var docKeys [][]byte
+	if err := docs.ForEach(func(rowKey, _ []byte) error {
+		docKeys = append(docKeys, cloneBytes(rowKey))
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, rowKey := range docKeys {
+		if err := docs.Delete(rowKey); err != nil {
+			return err
+		}
+	}
+	if err := ftsCfgSet(cfgBucket, ftsCfgDocsKey, 0); err != nil {
+		return err
+	}
+	if err := ftsCfgSet(cfgBucket, ftsCfgTokensKey, 0); err != nil {
+		return err
+	}
+	return cfgBucket.Put(ftsCfgTokenizerVersionKey, []byte(ftsTokenizerVersion))
+}
+
+// ReindexFTSClear abre su propia tx de escritura.
+// NO llamar dentro de otra tx/Update/View (como los helpers CAS y FTS).
+func (db *DB) ReindexFTSClear(name []byte) error {
+	return db.Update(func(tx *Tx) error {
+		return tx.ReindexFTSClear(name)
+	})
+}
+
 // ftsPosting es una entrada rowid→tf del postings de un término.
 type ftsPosting struct {
 	rowid uint64
 	tf    uint64
 }
 
-// ftsTokenize parte text en tokens alfanuméricos ASCII en minúsculas.
-// Todo byte fuera de [a-z0-9] (incluido cualquier byte no-ASCII: CJK,
-// acentos) es separador.
+// ftsTokenize segmenta text en runas, conserva unicode.IsLetter/IsNumber,
+// pliega con unicode.ToLower (acentos intactos) y stemmea cada token con el
+// Snowball español vendoreado. CJK corre como tokens (IsLetter los agrupa):
+// fuera de scope en calidad, garantizado no-crash. Choke point único:
+// alimenta FTSIndex, FTSSearch y (vía ftsTokenizeAll) FTSSearchQ en e2.go.
 func ftsTokenize(text string) []string {
 	var out []string
-	var cur []byte
+	var current []rune
 	flush := func() {
-		if len(cur) > 0 {
-			out = append(out, string(cur))
-			cur = cur[:0]
+		if len(current) == 0 {
+			return
 		}
+		token := string(current)
+		current = current[:0]
+		stemmed := spanish.StemWord(token)
+		if stemmed == "" {
+			return
+		}
+		out = append(out, stemmed)
 	}
-	for i := 0; i < len(text); i++ {
-		c := text[i]
-		switch {
-		case c >= 'a' && c <= 'z' || c >= '0' && c <= '9':
-			cur = append(cur, c)
-		case c >= 'A' && c <= 'Z':
-			cur = append(cur, c+('a'-'A'))
-		default:
+	for _, runeValue := range text {
+		if unicode.IsLetter(runeValue) || unicode.IsNumber(runeValue) {
+			current = append(current, unicode.ToLower(runeValue))
+		} else {
 			flush()
 		}
 	}
