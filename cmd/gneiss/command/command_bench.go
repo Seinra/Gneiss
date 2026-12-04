@@ -2,6 +2,7 @@ package command
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -93,6 +94,18 @@ func (o *benchOptions) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.freelistType, "freelist-type", "array", "")
 }
 
+// createBenchTempPath reserves an unused temp path for the bench database.
+// The created file is removed immediately; only the path is reused.
+func createBenchTempPath() (string, error) {
+	f, err := os.CreateTemp("", "bolt-bench-")
+	if err != nil {
+		return "", err
+	}
+	f.Close()
+	os.Remove(f.Name())
+	return f.Name(), nil
+}
+
 // Returns an error if `bench` options are not valid.
 func (o *benchOptions) Validate() error {
 	// Require that batch size can be evenly divided by the iteration count if set.
@@ -122,6 +135,10 @@ func (o *benchOptions) Validate() error {
 		return fmt.Errorf("invalid freelist type: %s", o.freelistType)
 	}
 
+	// The concurrent path is capped at 2 readers: one writer plus at most
+	// two last-N readers covers the 1-reader and 2-reader fan-outs while
+	// keeping scheduling noise out of the measurement, so results stay
+	// comparable across runs. Larger fan-outs stay out of scope.
 	if o.concurrentReaders < 0 || o.concurrentReaders > 2 {
 		return fmt.Errorf("concurrent-readers must be 0, 1 or 2: %d", o.concurrentReaders)
 	}
@@ -138,13 +155,11 @@ func (o *benchOptions) Validate() error {
 
 	// Generate temp path if one is not passed in.
 	if o.path == "" {
-		f, err := os.CreateTemp("", "bolt-bench-")
+		path, err := createBenchTempPath()
 		if err != nil {
 			return fmt.Errorf("temp file: %s", err)
 		}
-		f.Close()
-		os.Remove(f.Name())
-		o.path = f.Name()
+		o.path = path
 	}
 
 	return nil
@@ -154,13 +169,11 @@ func (o *benchOptions) Validate() error {
 func (o *benchOptions) SetOptionValues() error {
 	// Generate temp path if one is not passed in.
 	if o.path == "" {
-		f, err := os.CreateTemp("", "bolt-bench-")
+		path, err := createBenchTempPath()
 		if err != nil {
 			return fmt.Errorf("error creating temp file: %s", err)
 		}
-		f.Close()
-		os.Remove(f.Name())
-		o.path = f.Name()
+		o.path = path
 	}
 
 	// Set batch size to iteration size if not set.
@@ -281,7 +294,7 @@ func benchFunc(cmd *cobra.Command, options *benchOptions) error {
 
 func runWrites(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, results *benchResults, r *rand.Rand) ([]nestedKey, error) {
 	// Start profiling for writes.
-	if options.profileMode == "rw" || options.profileMode == "w" {
+	if benchProfilesWrites(options.profileMode) {
 		startProfiling(cmd, options)
 	}
 
@@ -351,7 +364,10 @@ func runWritesWithSource(cmd *cobra.Command, db *gneiss.DB, options *benchOption
 
 	for i := int64(0); i < options.iterations; i += options.batchSize {
 		if err := db.Update(func(tx *gneiss.Tx) error {
-			b, _ := tx.CreateBucketIfNotExists(benchBucketName)
+			b, err := tx.CreateBucketIfNotExists(benchBucketName)
+			if err != nil {
+				return err
+			}
 			b.FillPercent = options.fillPercent
 
 			fmt.Fprintf(cmd.ErrOrStderr(), "Starting write iteration %d\n", i)
@@ -388,7 +404,10 @@ func runWritesDeletesWithSource(cmd *cobra.Command, db *gneiss.DB, options *benc
 
 	for i := int64(0); i < options.iterations; i += options.batchSize {
 		if err := db.Update(func(tx *gneiss.Tx) error {
-			b, _ := tx.CreateBucketIfNotExists(benchBucketName)
+			b, err := tx.CreateBucketIfNotExists(benchBucketName)
+			if err != nil {
+				return err
+			}
 			b.FillPercent = options.fillPercent
 
 			fmt.Fprintf(cmd.ErrOrStderr(), "Starting delete iteration %d, deleteSize: %d\n", i, deleteSize)
@@ -480,9 +499,15 @@ func runWritesNestedWithSource(cmd *cobra.Command, db *gneiss.DB, options *bench
 	return keys, nil
 }
 
+// errReverseNestUnsupported rejects reverse reads over nested buckets. T2 is
+// the small-workload bench track whose reverse scan assumes flat top-level
+// keys and walks Cursor Last->Prev; nest write modes fan out into one
+// sub-bucket per batch, which that scan cannot cover.
+var errReverseNestUnsupported = errors.New("reverse read mode does not support nest write modes in T2")
+
 func runReads(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, results *benchResults, keys []nestedKey) error {
 	// Start profiling for reads.
-	if options.profileMode == "r" {
+	if benchProfilesReadsOnly(options.profileMode) {
 		startProfiling(cmd, options)
 	}
 
@@ -511,7 +536,7 @@ func runReads(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, results 
 	case "reverse":
 		switch options.writeMode {
 		case "seq-nest", "rnd-nest":
-			return fmt.Errorf("reverse read mode does not support nest write modes in T2")
+			return errReverseNestUnsupported
 		default:
 			err = runReadsReverse(db, options, results)
 		}
@@ -522,8 +547,9 @@ func runReads(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, results 
 	// Save read time.
 	results.setDuration(time.Since(t))
 
-	// Stop profiling for reads.
-	if options.profileMode == "rw" || options.profileMode == "r" {
+	// Stop profiling for reads (rw and r modes; in w mode only writes ran
+	// and the write phase already stopped its own profile).
+	if benchProfilesReads(options.profileMode) {
 		stopProfiling(cmd)
 	}
 
@@ -531,6 +557,17 @@ func runReads(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, results 
 }
 
 type nestedKey struct{ bucket, key []byte }
+
+// walkBucketEntries visits every key/value pair of the bucket from First to
+// Next in order. It stops at the first callback error, which is returned.
+func walkBucketEntries(c *gneiss.Cursor, fn func(k, v []byte) error) error {
+	for k, v := c.First(); k != nil; k, v = c.Next() {
+		if err := fn(k, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func runReadsSequential(_ *cobra.Command, db *gneiss.DB, options *benchOptions, results *benchResults) error {
 	return db.View(func(tx *gneiss.Tx) error {
@@ -541,15 +578,13 @@ func runReadsSequential(_ *cobra.Command, db *gneiss.DB, options *benchOptions, 
 			err := func() error {
 				defer func() { results.addCompletedOps(numReads) }()
 
-				c := tx.Bucket(benchBucketName).Cursor()
-				for k, v := c.First(); k != nil; k, v = c.Next() {
+				return walkBucketEntries(tx.Bucket(benchBucketName).Cursor(), func(_, v []byte) error {
 					numReads++
 					if v == nil {
 						return ErrInvalidValue
 					}
-				}
-
-				return nil
+					return nil
+				})
 			}()
 
 			if err != nil {
@@ -789,7 +824,10 @@ func runConcurrentWriter(cmd *cobra.Command, db *gneiss.DB, options *benchOption
 	}
 	for i := int64(0); i < options.iterations; i += options.batchSize {
 		if err := db.Update(func(tx *gneiss.Tx) error {
-			b, _ := tx.CreateBucketIfNotExists(benchBucketName)
+			b, err := tx.CreateBucketIfNotExists(benchBucketName)
+			if err != nil {
+				return err
+			}
 			b.FillPercent = options.fillPercent
 
 			fmt.Fprintf(cmd.ErrOrStderr(), "Starting write iteration %d\n", i)
@@ -817,6 +855,11 @@ func runConcurrentWriter(cmd *cobra.Command, db *gneiss.DB, options *benchOption
 
 // concurrentReader honors --read-mode: seq scans forward, rnd point-gets
 // keys written so far, reverse walks last-N backwards.
+//
+// NOTE (measurement path): concurrent readers observe only successful reads.
+// View errors and nil values are skipped and never fail the run; adding
+// error propagation or backoff here would perturb the hot timing loop, so
+// any change needs a dedicated follow-up with before/after numbers.
 func concurrentReader(db *gneiss.DB, options *benchOptions, results *benchResults, done <-chan struct{}, mu *sync.Mutex, keys *[][]byte) {
 	switch options.readMode {
 	case "seq":
@@ -841,13 +884,17 @@ func concurrentSeqReader(db *gneiss.DB, options *benchOptions, results *benchRes
 			if b == nil {
 				return nil
 			}
-			c := b.Cursor()
 			var n int64
-			for k, v := c.First(); k != nil; k, v = c.Next() {
-				if v == nil {
-					continue
+			// Nil values are skipped without failing the run (fail-closed
+			// single-View readers above return ErrInvalidValue instead).
+			// The callback never fails, so walkBucketEntries always returns nil here.
+			if err := walkBucketEntries(b.Cursor(), func(_, v []byte) error {
+				if v != nil {
+					n++
 				}
-				n++
+				return nil
+			}); err != nil {
+				return err
 			}
 			if n > 0 {
 				results.addCompletedOps(n)
@@ -950,6 +997,13 @@ func checkProgress(results *benchResults, finishChan chan interface{}, stderr io
 		}
 	}
 }
+
+// benchProfilesReads reports whether profileMode stops profiling in the read
+// phase (rw, r): rw stops the write-started profile, r stops its own. In w
+// mode only writes ran and the write phase already stopped its own profile.
+func benchProfilesReads(mode string) bool     { return mode == "rw" || mode == "r" }
+func benchProfilesWrites(mode string) bool    { return mode == "rw" || mode == "w" }
+func benchProfilesReadsOnly(mode string) bool { return mode == "r" }
 
 var cpuprofile, memprofile, blockprofile *os.File
 

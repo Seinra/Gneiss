@@ -3,12 +3,15 @@ package command_test
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	gneiss "github.com/Seinra/gneiss"
 	"github.com/Seinra/gneiss/cmd/gneiss/command"
 )
 
@@ -108,4 +111,88 @@ func TestBenchCommand_ConcurrentRejectsUnsupportedWriteMode(t *testing.T) {
 	err := rootCmd.Execute()
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "concurrent-readers supports write modes seq, rnd")
+}
+
+// R4-14 gap: every non-flat write mode stays rejected in the concurrent
+// path, not just seq-nest. Validation fails before any DB work, so these
+// pins are fast (no 1s read loop).
+func TestBenchCommand_ConcurrentRejectsAllNonFlatWriteModes(t *testing.T) {
+	for _, mode := range []string{"seq-nest", "rnd-nest", "seq-del"} {
+		t.Run(mode, func(t *testing.T) {
+			rootCmd := command.NewRootCommand()
+			rootCmd.SetOut(newSafeWriter())
+			rootCmd.SetErr(newSafeWriter())
+			rootCmd.SetArgs([]string{"bench", "--count", "10", "--batch-size", "10", "--write-mode", mode, "--concurrent-readers", "1"})
+			err := rootCmd.Execute()
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "concurrent-readers supports write modes seq, rnd")
+		})
+	}
+}
+
+// R4-03 pin: reverse reads reject nest write modes (typed sentinel,
+// message preserved). Writes run tiny and fast; runReads fails before
+// the 1s read loop.
+func TestBenchCommand_ReverseRejectsNestWriteModes(t *testing.T) {
+	for _, mode := range []string{"seq-nest", "rnd-nest"} {
+		t.Run(mode, func(t *testing.T) {
+			rootCmd := command.NewRootCommand()
+			rootCmd.SetOut(newSafeWriter())
+			rootCmd.SetErr(newSafeWriter())
+			rootCmd.SetArgs([]string{"bench", "--count", "10", "--batch-size", "10", "--write-mode", mode, "--read-mode", "reverse"})
+			err := rootCmd.Execute()
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "reverse read mode does not support nest write modes")
+		})
+	}
+}
+
+// R4-14 pin: putBenchKey session+seq encoding through the public CLI.
+// Runs a tiny seq workload, keeps the file, and asserts the first stored
+// key byte-for-byte (hand-derived literals, independent of the encoder).
+// Keys below 16B drop the session prefix by design: only 16B keys carry
+// the session in the high 8 bytes; 8B keeps seq, 4B its low 32 bits, and
+// tiny keys the low bytes big-endian.
+func TestBenchCommand_PutBenchKeyEncoding(t *testing.T) {
+	const sessionID = uint64(0x0102030405060708)
+	tests := []struct {
+		name    string
+		keySize int
+		want    []byte
+	}{
+		{"16B session+seq", 16, []byte{1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 1}},
+		{"8B seq session dropped", 8, []byte{0, 0, 0, 0, 0, 0, 0, 1}},
+		{"4B low 32 bits", 4, []byte{0, 0, 0, 1}},
+		{"1B tiny low byte", 1, []byte{1}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "bench.db")
+			rootCmd := command.NewRootCommand()
+			rootCmd.SetOut(newSafeWriter())
+			rootCmd.SetErr(newSafeWriter())
+			rootCmd.SetArgs([]string{
+				"bench", "--count", "10",
+				"--key-size", fmt.Sprint(tt.keySize),
+				"--session-id", fmt.Sprint(sessionID),
+				"--path", path, "--work",
+			})
+			require.NoError(t, rootCmd.Execute())
+
+			db, err := gneiss.Open(path, 0600, nil)
+			require.NoError(t, err)
+			var first []byte
+			require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+				bucket := tx.Bucket([]byte("bench"))
+				require.NotNil(t, bucket)
+				key, _ := bucket.Cursor().First()
+				first = append([]byte(nil), key...)
+				return nil
+			}))
+			require.NoError(t, db.Close())
+			require.NoError(t, os.Remove(path))
+			require.Equal(t, tt.want, first)
+		})
+	}
 }

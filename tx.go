@@ -589,7 +589,7 @@ func (tx *Tx) write() error {
 		return err
 	}
 
-	// R5 group-commit, opción A WAL-aware (S1+S4): when the WAL sidecar is
+	// R5 group-commit, option A WAL-aware (S1+S4): when the WAL sidecar is
 	// active the data-file fdatasync here is redundant. The WAL commit
 	// fsync makes the page images durable, and the meta fdatasync in
 	// writeMeta flushes this same file's data pages too, so a grouped

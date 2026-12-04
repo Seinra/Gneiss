@@ -58,26 +58,26 @@ const (
 	ftsBM25B  = 0.75
 )
 
-// Claves de configuración dentro del bucket _fts_<name>_cfg.
+// Configuration keys inside the _fts_<name>_cfg bucket.
 var (
 	ftsCfgDocsKey             = []byte("docs")
 	ftsCfgTokensKey           = []byte("tokens")
 	ftsCfgTokenizerVersionKey = []byte("tokenizerVersion")
 )
 
-// ftsTokenizerVersion identifica el pipeline tokenizer+stemmer que produjo
-// los postings. Cambiar el pipeline exige bump + reindex (fail-closed).
+// ftsTokenizerVersion identifies the tokenizer+stemmer pipeline that produced
+// the postings. Changing the pipeline requires a bump + reindex (fail-closed).
 const ftsTokenizerVersion = "snowball-es-v1"
 
-// ErrNeedsReindex indica que el índice FTS fue creado con un tokenizer
-// distinto (o sin version-key) y debe reindexarse: llamar ReindexFTSClear
-// en tx de escritura y re-agregar los docs. Es fail-closed y NO es
-// retryable (reintentarlo sin reindexar devuelve el mismo error).
+// ErrNeedsReindex reports that the FTS index was created with a different
+// tokenizer (or without a version key) and must be reindexed: call
+// ReindexFTSClear in a write tx and re-add the docs. It is fail-closed and
+// NOT retryable (retrying without reindexing returns the same error).
 var ErrNeedsReindex = errors.New("fts: tokenizer version mismatch: reindex required")
 
-// CreateFTSIndex valida el nombre y reserva los buckets del índice.
-// Es idempotente: si el índice ya existe no hace nada.
-// Requiere tx de escritura.
+// CreateFTSIndex validates the name and reserves the index buckets.
+// It is idempotent: if the index already exists it does nothing.
+// Requires a write tx.
 func (tx *Tx) CreateFTSIndex(name []byte) error {
 	if tx.db == nil {
 		return berrors.ErrTxClosed
@@ -334,12 +334,12 @@ func (db *DB) FTSSearch(name []byte, query string) ([]FTSResult, error) {
 	return out, nil
 }
 
-// ReindexFTSClear vacía los postings del índice name (términos y docs) y
-// resetea los contadores, dejando tokenizerVersion en el valor vigente
-// para que el llamador re-agregue los docs ya stemmeados. Requiere tx de
-// escritura; índice inexistente → ErrBucketNotFound. No verifica versión
-// (es la vía de reparación ante ErrNeedsReindex): reutiliza Delete de
-// terms/docs y ftsCfgSet para docs/tokens.
+// ReindexFTSClear empties the postings of index name (terms and docs) and
+// resets the counters, leaving tokenizerVersion at the current value so the
+// caller re-adds the already-stemmed docs. Requires a write tx; missing
+// index → ErrBucketNotFound. It does not check the version (it is the
+// repair path for ErrNeedsReindex): it reuses Delete for terms/docs and
+// ftsCfgSet for docs/tokens.
 func (tx *Tx) ReindexFTSClear(name []byte) error {
 	if tx.db == nil {
 		return berrors.ErrTxClosed
