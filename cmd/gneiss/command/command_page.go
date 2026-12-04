@@ -149,7 +149,7 @@ func pagePrintMeta(w io.Writer, buf []byte) error {
 // instead of frame bytes; corrupt frames fail closed with an error.
 func pagePrintLeaf(w io.Writer, buf []byte, formatValue string) error {
 	p := common.LoadPage(buf)
-	decoded, _, err := pagecodec.DecodeIfLeafPage(p, buf)
+	decoded, _, err := pagecodec.DecodeLeafFrameIfEncoded(p, buf)
 	if err != nil {
 		return err
 	}

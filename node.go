@@ -283,7 +283,7 @@ func (n *node) writeSize() int {
 // DecodeBucketLeafPage returns a decoded heap image when page holds a leaf
 // frame, or page unchanged otherwise. It is the bucket-aware seam for
 // read-only verifiers (Tx.Check); the buffer-aware twin lives in
-// pagecodec.DecodeIfLeafPage and serves surgeon and page printing, which
+// pagecodec.DecodeLeafFrameIfEncoded and serves surgeon and page printing, which
 // work from raw page images without a bucket. Corrupt frames return an
 // error wrapping pagecodec.ErrCorrupt instead of panicking, so the caller
 // reports corruption as data. Inline bucket pages (the bucket's own fake
@@ -301,7 +301,7 @@ func DecodeBucketLeafPage(bucket *Bucket, page *common.Page) (*common.Page, erro
 		return page, nil
 	}
 	buf := common.UnsafeByteSlice(unsafe.Pointer(page), 0, 0, int(available))
-	decoded, _, err := pagecodec.DecodeIfLeafPage(page, buf)
+	decoded, _, err := pagecodec.DecodeLeafFrameIfEncoded(page, buf)
 	if err != nil {
 		return nil, err
 	}

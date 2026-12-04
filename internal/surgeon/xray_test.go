@@ -180,7 +180,7 @@ func TestFindPathsToKey_CompressedLeaf(t *testing.T) {
 	// Raw bytes are a frame; decode through the same seam the library
 	// uses and pin real values, not garbage.
 	require.True(t, pagecodec.IsEncoded(buf[int(common.PageHeaderSize):]))
-	dp, _, err := pagecodec.DecodeIfLeafPage(p, buf)
+	dp, _, err := pagecodec.DecodeLeafFrameIfEncoded(p, buf)
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, key, dp.LeafPageElement(0).Key())
 	require.LessOrEqual(t, key, dp.LeafPageElement(dp.Count()-1).Key())
