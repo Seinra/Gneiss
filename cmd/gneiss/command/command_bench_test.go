@@ -91,6 +91,15 @@ func TestBenchCommand_Run(t *testing.T) {
 
 // Correction R2-01/R3-1: nest/del write modes stay rejected in the concurrent
 // path instead of being silently measured as a different workload.
+func TestBenchCommand_RejectsInvalidFreelistType(t *testing.T) {
+	rootCmd := command.NewRootCommand()
+	rootCmd.SetOut(newSafeWriter())
+	rootCmd.SetErr(newSafeWriter())
+	rootCmd.SetArgs([]string{"bench", "--count", "10", "--freelist-type", "bogus"})
+	err := rootCmd.Execute()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "invalid freelist type")
+}
 func TestBenchCommand_ConcurrentRejectsUnsupportedWriteMode(t *testing.T) {
 	rootCmd := command.NewRootCommand()
 	rootCmd.SetOut(newSafeWriter())
