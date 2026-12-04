@@ -472,9 +472,7 @@ func ftsOpenBuckets(tx *Tx, name []byte) (*Bucket, *Bucket, *Bucket, error) {
 
 // ftsCheckTokenizerVersion fail-closes on tokenizer mismatch: the cfg bucket
 // must carry the current ftsTokenizerVersion, otherwise the caller must run
-// ReindexFTSClear + re-add. Shared by FTSIndex/FTSSearch (e2.go FTSSearchQ
-// mirrors the same check; wiring it here is a follow-up since e2.go is out
-// of scope for this slice).
+// ReindexFTSClear + re-add. Shared by FTSIndex/FTSSearch and e2.go FTSSearchQ.
 func ftsCheckTokenizerVersion(configBucket *Bucket) error {
 	if string(configBucket.Get(ftsCfgTokenizerVersionKey)) != ftsTokenizerVersion {
 		return ErrNeedsReindex
