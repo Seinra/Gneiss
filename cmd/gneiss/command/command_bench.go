@@ -547,8 +547,9 @@ func runReads(cmd *cobra.Command, db *gneiss.DB, options *benchOptions, results 
 	// Save read time.
 	results.setDuration(time.Since(t))
 
-	// Stop profiling for reads (rw and r modes; in w mode only writes ran).
-	if benchProfilesWrites(options.profileMode) || benchProfilesReadsOnly(options.profileMode) {
+	// Stop profiling for reads (rw and r modes; in w mode only writes ran
+	// and the write phase already stopped its own profile).
+	if benchProfilesReads(options.profileMode) {
 		stopProfiling(cmd)
 	}
 
@@ -997,11 +998,10 @@ func checkProgress(results *benchResults, finishChan chan interface{}, stderr io
 	}
 }
 
-// benchProfilesWrites reports whether profileMode turns profiling on for the
-// write phase (w, rw). benchProfilesReadsOnly reports whether it turns
-// profiling on for the read phase without the write phase (r); in rw mode
-// the write phase already started it. Read-phase stops mirror the starts:
-// rw stops a write-started profile, r stops its own.
+// benchProfilesReads reports whether profileMode stops profiling in the read
+// phase (rw, r): rw stops the write-started profile, r stops its own. In w
+// mode only writes ran and the write phase already stopped its own profile.
+func benchProfilesReads(mode string) bool     { return mode == "rw" || mode == "r" }
 func benchProfilesWrites(mode string) bool    { return mode == "rw" || mode == "w" }
 func benchProfilesReadsOnly(mode string) bool { return mode == "r" }
 
