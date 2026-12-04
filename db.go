@@ -711,23 +711,37 @@ func (db *DB) growForReplay(pending []wal.Committed) error {
 // safe point (see beginRWTx). It is explicit and runs outside the hot
 // commit path.
 //
+// Concurrency (R3-003): concurrent CheckpointWAL is supported. The snapshot
+// (active-writer check plus SafeUpTo mark) is taken briefly under metalock;
+// Truncate runs after the lock is released and takes the leaf writer.mutex
+// itself. Allowed lock order is metalock -> writer.mutex (leaf); this method
+// never takes rwlock, so it cannot deadlock against beginRWTx
+// (rwlock -> metalock).
+//
 // Snapshot (C1) stays caller-owned: take it with Tx.CopyFile under a read
 // transaction, which never blocks writers; this method only discards
 // already-durable WAL prefix (C2 mark + truncate).
 //
-// It must be called without an active write transaction.
+// It must be called without an active write transaction. Concurrent
+// CheckpointWAL during VacuumInPlace is caller-excluded by contract: the
+// post-swap probe sets rwtx outside beginRWTx by design, so a checkpoint
+// racing vacuum fails closed while the probe transaction is installed.
 func (db *DB) CheckpointWAL() error {
 	if db.wal == nil {
 		return nil
 	}
+	db.metalock.Lock()
 	if db.rwtx != nil {
+		db.metalock.Unlock()
 		return fmt.Errorf("wal checkpoint: active write transaction")
 	}
+	safeUpTo := db.wal.SafeUpTo()
+	db.metalock.Unlock()
 	// DB.NoSync is mutable after Open; keep the explicit truncate sync
 	// consistent with the current flag (hot-path commits refresh it in
 	// Tx.writeMeta before every WAL Commit).
 	db.wal.SetDoSync(!db.NoSync || common.IgnoreNoSync)
-	return db.wal.Truncate(db.wal.SafeUpTo())
+	return db.wal.Truncate(safeUpTo)
 }
 
 func (db *DB) fileSize() (int, error) {

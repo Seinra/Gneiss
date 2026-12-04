@@ -19,6 +19,20 @@
 // cleanly. A truncated tail (short read at end of file) also stops cleanly.
 // Fully present bytes that fail validation are corruption (ErrCorrupt) and
 // fail closed: the WAL is purely additive, so refusing to replay is safe.
+//
+// Permissions: the WAL sidecar is created with mode 0600 intentionally and
+// the library never widens it (there is no mode passthrough). The operator
+// rule is: the database uid must own the directory and the sidecar, and the
+// mode must stay owner-only. Reopen failures caused by ownership or mode
+// surface as permission errors hinting at uid/mode; fix the ownership,
+// never the library mode.
+//
+// Corruption runbook: a fully present record that fails validation fails
+// closed (ErrCorrupt, with the record offset in the error) and recovery
+// refuses to replay. Suspected bitrot is handled outside the library:
+// restore the last known-good snapshot, then perform offline surgery on a
+// copy (never on the live file); Truncate refuses a corrupt WAL for the
+// same reason.
 package wal
 
 import (
@@ -32,6 +46,8 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+
+	berrors "github.com/Seinra/gneiss/errors"
 )
 
 // Magic values identifying WAL records on disk.
@@ -221,14 +237,14 @@ func scanCommitted(data []byte, pageSize int) ([]Committed, error) {
 			return records, nil
 		}
 		if magic := binary.LittleEndian.Uint32(data[position : position+magicSize]); magic != frameMagic {
-			return records, fmt.Errorf("wal: record at offset %d is not a frame: %w", position, ErrCorrupt)
+			return nil, fmt.Errorf("wal: record at offset %d is not a frame: %w", position, ErrCorrupt)
 		}
 		decoded, consumed, err := decodeFrame(data[position:], pageSize)
 		if err != nil {
 			if errors.Is(err, errShortBuffer) {
 				return records, nil
 			}
-			return records, err
+			return nil, fmt.Errorf("wal: record at offset %d: %w", position, err)
 		}
 		rest := data[position+consumed:]
 		if len(rest) == 0 {
@@ -245,7 +261,7 @@ func scanCommitted(data []byte, pageSize int) ([]Committed, error) {
 			if errors.Is(err, errShortBuffer) {
 				return records, nil
 			}
-			return records, err
+			return nil, fmt.Errorf("wal: record at offset %d: %w", position, err)
 		}
 		record := Committed{TransactionID: decoded.TransactionID, Meta: slices.Clone(metaPage)}
 		record.Pages = make([]PageEntry, 0, len(decoded.Pages))
@@ -374,12 +390,38 @@ func OpenWriter(path string, pageSize int, doSync bool, openFile func(string, in
 	return &Writer{file: file, path: path, openFile: openFile, pageSize: pageSize, doSync: doSync}, nil
 }
 
-// Append records the dirty page images of one transaction. Bytes are copied
+// nilHandleError fails closed for calls on a nil or closed Writer: the
+// handle is broken (failed post-rename reopen, or use after Close) and the
+// database must be reopened. It reuses the shared ErrDatabaseNotOpen
+// sentinel (no new sentinel) and cites the WAL path where one exists.
+func nilHandleError(operation, path string) error {
+	if path == "" {
+		return fmt.Errorf("wal: %s: wal handle broken, reopen database: %w", operation, berrors.ErrDatabaseNotOpen)
+	}
+	return fmt.Errorf("wal: %s %s: wal handle broken, reopen database: %w", operation, path, berrors.ErrDatabaseNotOpen)
+}
+
+// reopenHintError wraps a post-rename reopen failure. Permission failures
+// hint at the operator rule (check uid/mode); other errors pass through
+// with the path cited and nothing deleted.
+func reopenHintError(path string, err error) error {
+	if os.IsPermission(err) {
+		return fmt.Errorf("wal: truncate reopen %s failed (check uid/mode): %w", path, err)
+	}
+	return fmt.Errorf("wal: truncate reopen %s failed: %w", path, err)
+}
+
 // into the WAL file synchronously, so the caller may reuse its buffers after
 // Append returns. No fsync happens here: durability comes from Commit.
 func (writer *Writer) Append(transactionID uint64, pages []PageEntry) error {
+	if writer == nil {
+		return nilHandleError("append", "")
+	}
 	writer.mutex.Lock()
 	defer writer.mutex.Unlock()
+	if writer.file == nil {
+		return nilHandleError("append", writer.path)
+	}
 	for _, page := range pages {
 		wantLength := (uint64(page.Overflow) + 1) * uint64(writer.pageSize)
 		if uint64(len(page.Bytes)) != wantLength {
@@ -398,8 +440,14 @@ func (writer *Writer) Append(transactionID uint64, pages []PageEntry) error {
 // opened with doSync=false). Only after Commit returns may the database meta
 // page be written: order is always data → WAL+fsync → meta+fsync.
 func (writer *Writer) Commit(transactionID uint64, metaPage []byte) error {
+	if writer == nil {
+		return nilHandleError("commit", "")
+	}
 	writer.mutex.Lock()
 	defer writer.mutex.Unlock()
+	if writer.file == nil {
+		return nilHandleError("commit", writer.path)
+	}
 	if len(metaPage) != writer.pageSize {
 		return fmt.Errorf("wal: commit tx %d meta length %d, want %d",
 			transactionID, len(metaPage), writer.pageSize)
@@ -443,6 +491,44 @@ func (writer *Writer) SafeUpTo() uint64 {
 	return writer.safeUpTo
 }
 
+// Size reports the current WAL file size in bytes. The read is best-effort:
+// a concurrent append may grow the file immediately after the stat. A nil
+// or closed writer fails closed with the shared ErrDatabaseNotOpen sentinel
+// (no new sentinel).
+//
+// Operators: Size is the checkpoint signal (see NeedsCheckpoint). The
+// guidance is 256MiB by default with a caller-chosen threshold per
+// workload; the library never logs or checkpoints by itself.
+func (writer *Writer) Size() (uint64, error) {
+	if writer == nil {
+		return 0, nilHandleError("size", "")
+	}
+	writer.mutex.Lock()
+	path := writer.path
+	broken := writer.file == nil
+	writer.mutex.Unlock()
+	if broken {
+		return 0, nilHandleError("size", path)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, fmt.Errorf("wal: size %s failed: %w", path, err)
+	}
+	return uint64(info.Size()), nil
+}
+
+// NeedsCheckpoint reports whether Size has reached the given threshold in
+// bytes. The threshold is caller-chosen (pin with tiny values in tests,
+// never real GiBs); production guidance is 256MiB by default. There is no
+// auto-truncate: the application decides when to call Truncate.
+func (writer *Writer) NeedsCheckpoint(threshold uint64) (bool, error) {
+	size, err := writer.Size()
+	if err != nil {
+		return false, err
+	}
+	return size >= threshold, nil
+}
+
 // Truncate drops every committed record with transactionID <= upTo and keeps
 // the rest. It is explicit and runs outside the hot commit path. Rewriting a
 // corrupt WAL is refused: fix or remove the file instead.
@@ -454,8 +540,14 @@ func (writer *Writer) SafeUpTo() uint64 {
 // replacement in place. The result file is byte-identical to the in-place
 // rewrite it replaces.
 func (writer *Writer) Truncate(upTo uint64) error {
+	if writer == nil {
+		return nilHandleError("truncate", "")
+	}
 	writer.mutex.Lock()
 	defer writer.mutex.Unlock()
+	if writer.file == nil {
+		return nilHandleError("truncate", writer.path)
+	}
 	tmpPath := writer.path + ".tmp"
 	// Best-effort cleanup of a stale tmp file from an interrupted
 	// truncate. The error is ignored on purpose: a missing file is the
@@ -513,7 +605,7 @@ func (writer *Writer) Truncate(upTo uint64) error {
 		if reopenErr != nil {
 			writer.file = nil
 			_ = os.Remove(tmpPath)
-			return fmt.Errorf("wal: truncate rename %s failed and reopen %s failed: %v: %w", tmpPath, writer.path, err, reopenErr)
+			return fmt.Errorf("wal: truncate rename %s failed and %w: %v", tmpPath, reopenHintError(writer.path, reopenErr), err)
 		}
 		writer.file = file
 		_ = os.Remove(tmpPath)
@@ -524,7 +616,7 @@ func (writer *Writer) Truncate(upTo uint64) error {
 	file, err := writer.openFile(writer.path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
 		writer.file = nil
-		return fmt.Errorf("wal: truncate reopen failed: %w", err)
+		return reopenHintError(writer.path, err)
 	}
 	writer.file = file
 	if writer.doSync {

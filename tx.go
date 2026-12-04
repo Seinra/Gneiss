@@ -370,8 +370,12 @@ func (tx *Tx) close() {
 		var freelistPendingN = tx.db.freelist.PendingCount()
 		var freelistAlloc = tx.db.freelist.EstimatedWritePageSize()
 
-		// Remove transaction ref & writer lock.
+		// Remove transaction ref & writer lock. rwtx is cleared under
+		// metalock (order rwlock -> metalock, same as beginRWTx) so a
+		// concurrent CheckpointWAL snapshot never races a closing writer.
+		tx.db.metalock.Lock()
 		tx.db.rwtx = nil
+		tx.db.metalock.Unlock()
 		tx.db.rwlock.Unlock()
 
 		// Merge statistics.
