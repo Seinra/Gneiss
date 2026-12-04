@@ -110,8 +110,8 @@ func (tx *Tx) FTSIndex(name []byte, rowid uint64, text string) error {
 	if err != nil {
 		return err
 	}
-	if string(cfg.Get(ftsCfgTokenizerVersionKey)) != ftsTokenizerVersion {
-		return ErrNeedsReindex
+	if err := ftsCheckTokenizerVersion(cfg); err != nil {
+		return err
 	}
 
 	toks := ftsTokenize(text)
@@ -214,8 +214,8 @@ func (tx *Tx) FTSSearch(name []byte, query string) ([]FTSResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if string(cfg.Get(ftsCfgTokenizerVersionKey)) != ftsTokenizerVersion {
-		return nil, ErrNeedsReindex
+	if err := ftsCheckTokenizerVersion(cfg); err != nil {
+		return nil, err
 	}
 
 	qtoks := ftsTokenize(query)
@@ -351,29 +351,11 @@ func (tx *Tx) ReindexFTSClear(name []byte) error {
 	if err != nil {
 		return err
 	}
-	var termKeys [][]byte
-	if err := terms.ForEach(func(tokenKey, _ []byte) error {
-		termKeys = append(termKeys, cloneBytes(tokenKey))
-		return nil
-	}); err != nil {
+	if err := ftsClearBucket(terms); err != nil {
 		return err
 	}
-	for _, tokenKey := range termKeys {
-		if err := terms.Delete(tokenKey); err != nil {
-			return err
-		}
-	}
-	var docKeys [][]byte
-	if err := docs.ForEach(func(rowKey, _ []byte) error {
-		docKeys = append(docKeys, cloneBytes(rowKey))
-		return nil
-	}); err != nil {
+	if err := ftsClearBucket(docs); err != nil {
 		return err
-	}
-	for _, rowKey := range docKeys {
-		if err := docs.Delete(rowKey); err != nil {
-			return err
-		}
 	}
 	if err := ftsCfgSet(cfgBucket, ftsCfgDocsKey, 0); err != nil {
 		return err
@@ -486,6 +468,35 @@ func ftsOpenBuckets(tx *Tx, name []byte) (*Bucket, *Bucket, *Bucket, error) {
 		return nil, nil, nil, berrors.ErrBucketNotFound
 	}
 	return terms, docs, cfg, nil
+}
+
+// ftsCheckTokenizerVersion fail-closes on tokenizer mismatch: the cfg bucket
+// must carry the current ftsTokenizerVersion, otherwise the caller must run
+// ReindexFTSClear + re-add. Shared by FTSIndex/FTSSearch and e2.go FTSSearchQ.
+func ftsCheckTokenizerVersion(configBucket *Bucket) error {
+	if string(configBucket.Get(ftsCfgTokenizerVersionKey)) != ftsTokenizerVersion {
+		return ErrNeedsReindex
+	}
+	return nil
+}
+
+// ftsClearBucket vacia un bucket recolectando las claves antes de borrar
+// (ForEach prohibe mutar el bucket iterado). Lo usan los buckets terms y
+// docs de ReindexFTSClear.
+func ftsClearBucket(bucketToClear *Bucket) error {
+	var keys [][]byte
+	if err := bucketToClear.ForEach(func(key, _ []byte) error {
+		keys = append(keys, cloneBytes(key))
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, key := range keys {
+		if err := bucketToClear.Delete(key); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ftsPruneRowID elimina rowid de todos los postings; las claves de

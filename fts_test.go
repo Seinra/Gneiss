@@ -370,3 +370,55 @@ func TestFTSReindexClearRoundtrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []uint64{2}, ftsRowIDs(got))
 }
+
+func TestFTSReindexClearFailsClosed(t *testing.T) {
+	// Repair-path pins: missing index → ErrBucketNotFound; read-only tx →
+	// ErrTxNotWritable. Fail-closed, no retry without fixing the cause.
+	db, _ := openFTSTestDB(t)
+	err := db.ReindexFTSClear([]byte("nope"))
+	require.True(t, errors.Is(err, gerr.ErrBucketNotFound), "expected ErrBucketNotFound, got %v", err)
+
+	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		err := tx.ReindexFTSClear([]byte("docs"))
+		require.True(t, errors.Is(err, gerr.ErrTxNotWritable), "expected ErrTxNotWritable, got %v", err)
+		return nil
+	}))
+}
+
+func TestFTSTokenEdgeCasesNoCrash(t *testing.T) {
+	// DOCUMENTED no-crash pins (no quality claim): invalid UTF-8,
+	// numeric-only y punctuation-only no deben panicar; queries sin tokens
+	// devuelven vacio.
+	db, _ := openFTSTestDB(t)
+	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
+	invalid := string([]byte{0xff, 0xfe})
+	require.NotPanics(t, func() {
+		require.NoError(t, db.FTSIndex([]byte("docs"), 1, invalid))
+		require.NoError(t, db.FTSIndex([]byte("docs"), 2, "123 456"))
+		require.NoError(t, db.FTSIndex([]byte("docs"), 3, "!!! ..."))
+		require.NoError(t, db.FTSIndex([]byte("docs"), 4, ""))
+	})
+	var got []gneiss.FTSResult
+	var err error
+	require.NotPanics(t, func() {
+		got, err = db.FTSSearch([]byte("docs"), "!!! ...")
+	})
+	require.NoError(t, err)
+	require.Empty(t, got)
+	require.NotPanics(t, func() {
+		got, err = db.FTSSearch([]byte("docs"), "")
+	})
+	require.NoError(t, err)
+	require.Empty(t, got)
+	require.NotPanics(t, func() {
+		got, err = db.FTSSearch([]byte("docs"), invalid)
+	})
+	require.NoError(t, err)
+	require.Empty(t, got)
+	require.NotPanics(t, func() {
+		got, err = db.FTSSearch([]byte("docs"), "123")
+	})
+	require.NoError(t, err)
+	require.Equal(t, []uint64{2}, ftsRowIDs(got))
+}

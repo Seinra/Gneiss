@@ -598,8 +598,8 @@ func (tx *Tx) FTSSearchQ(name []byte, q FTSQuery) ([]FTSResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if string(cfg.Get(ftsCfgTokenizerVersionKey)) != ftsTokenizerVersion {
-		return nil, ErrNeedsReindex
+	if err := ftsCheckTokenizerVersion(cfg); err != nil {
+		return nil, err
 	}
 
 	anyToks, allToks, notToks := ftsQTokenize(q)

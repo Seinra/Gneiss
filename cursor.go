@@ -215,6 +215,9 @@ func (c *Cursor) next() (key []byte, value []byte, flags uint32) {
 	// S1 fast-path: the stack top is the cached leaf. Moving inside it needs
 	// no climb and no descent; the slow path below would reach the same
 	// state (break at top, no-op truncate, leaf no-op in goToFirst).
+	// The cnt>0 conjunct mirrors keyValue's empty-leaf guard (count==0 → nil):
+	// with cnt==0, index+1<cnt is already false for any valid leaf index, so
+	// it is kept as a cheap readability guard, not a behavior change.
 	if n := len(c.stack); n > 0 {
 		if top := &c.stack[n-1]; top.isLeaf() {
 			if cnt := top.count(); cnt > 0 && top.index+1 < cnt {
@@ -267,6 +270,9 @@ func (c *Cursor) prev() (key []byte, value []byte, flags uint32) {
 	// steps still fall through to the climb + last() descent below: without
 	// on-disk sibling links (format untouched) one descent per leaf crossed
 	// is inherent, amortized O(1) per key over a full reverse scan.
+	// The cnt>0 conjunct mirrors keyValue's empty-leaf guard (count==0 → nil);
+	// index>0 mirrors the slow-path climb condition and index<=cnt covers the
+	// Seek-past-end landing (index==cnt); both kept as readability guards.
 	if n := len(c.stack); n > 0 {
 		if top := &c.stack[n-1]; top.isLeaf() {
 			if cnt := top.count(); cnt > 0 && top.index > 0 && top.index <= cnt {
