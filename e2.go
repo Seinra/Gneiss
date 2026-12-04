@@ -809,7 +809,7 @@ func (db *DB) FTSSearchQ(name []byte, q FTSQuery) ([]FTSResult, error) {
 	return out, nil
 }
 
-// ftsTokenizeAll tokeniza cada frase y une los tokens (sin duplicados).
+// ftsTokenizeAll tokenizes each phrase and joins the tokens (no duplicates).
 func ftsTokenizeAll(phrases []string) []string {
 	seen := make(map[string]struct{})
 	var out []string
