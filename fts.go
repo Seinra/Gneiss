@@ -71,7 +71,9 @@ const ftsTokenizerVersion = "snowball-es-v1"
 
 // ErrNeedsReindex reports that the FTS index was created with a different
 // tokenizer (or without a version key) and must be reindexed: call
-// ReindexFTSClear in a write tx and re-add the docs. It is fail-closed and
+// ReindexFTSClear in a write tx and re-add the docs. Corrupt _cfg counters
+// (malformed uvarint) map here too: corrupt metadata means a suspect index,
+// so reindex rather than serving wrong counts. It is fail-closed and
 // NOT retryable (retrying without reindexing returns the same error).
 var ErrNeedsReindex = errors.New("fts: tokenizer version mismatch: reindex required")
 
@@ -87,9 +89,19 @@ func (tx *Tx) CreateFTSIndex(name []byte) error {
 	}
 	if _, _, cfgBucket, err := ftsCreateBuckets(tx, name); err != nil {
 		return err
-	} else if cfgBucket.Get(ftsCfgTokenizerVersionKey) == nil && ftsCfgGet(cfgBucket, ftsCfgDocsKey) == 0 {
-		if err := cfgBucket.Put(ftsCfgTokenizerVersionKey, []byte(ftsTokenizerVersion)); err != nil {
-			return err
+	} else {
+		docCount, err := ftsCfgGet(cfgBucket, ftsCfgDocsKey)
+		if err != nil {
+			return ErrNeedsReindex
+		}
+		tokenCount, err := ftsCfgGet(cfgBucket, ftsCfgTokensKey)
+		if err != nil {
+			return ErrNeedsReindex
+		}
+		if cfgBucket.Get(ftsCfgTokenizerVersionKey) == nil && docCount == 0 && tokenCount == 0 {
+			if err := cfgBucket.Put(ftsCfgTokenizerVersionKey, []byte(ftsTokenizerVersion)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -121,8 +133,14 @@ func (tx *Tx) FTSIndex(name []byte, rowid uint64, text string) error {
 	}
 
 	rowKey := ftsRowIDKey(rowid)
-	docCount := ftsCfgGet(cfg, ftsCfgDocsKey)
-	totalTokens := ftsCfgGet(cfg, ftsCfgTokensKey)
+	docCount, err := ftsCfgGet(cfg, ftsCfgDocsKey)
+	if err != nil {
+		return ErrNeedsReindex
+	}
+	totalTokens, err := ftsCfgGet(cfg, ftsCfgTokensKey)
+	if err != nil {
+		return ErrNeedsReindex
+	}
 
 	// Podar postings viejos del reindex sin tocar el docCount.
 	if old := docs.Get(rowKey); old != nil {
@@ -190,11 +208,17 @@ func (tx *Tx) FTSDelete(name []byte, rowid uint64) error {
 	if err := docs.Delete(rowKey); err != nil {
 		return err
 	}
-	docCount := ftsCfgGet(cfg, ftsCfgDocsKey)
+	docCount, err := ftsCfgGet(cfg, ftsCfgDocsKey)
+	if err != nil {
+		return ErrNeedsReindex
+	}
 	if docCount > 0 {
 		docCount--
 	}
-	totalTokens := ftsCfgGet(cfg, ftsCfgTokensKey)
+	totalTokens, err := ftsCfgGet(cfg, ftsCfgTokensKey)
+	if err != nil {
+		return ErrNeedsReindex
+	}
 	totalTokens -= oldLen
 	if err := ftsCfgSet(cfg, ftsCfgDocsKey, docCount); err != nil {
 		return err
@@ -227,8 +251,14 @@ func (tx *Tx) FTSSearch(name []byte, query string) ([]FTSResult, error) {
 		uniq[tok] = struct{}{}
 	}
 
-	docCount := ftsCfgGet(cfg, ftsCfgDocsKey)
-	totalTokens := ftsCfgGet(cfg, ftsCfgTokensKey)
+	docCount, err := ftsCfgGet(cfg, ftsCfgDocsKey)
+	if err != nil {
+		return nil, ErrNeedsReindex
+	}
+	totalTokens, err := ftsCfgGet(cfg, ftsCfgTokensKey)
+	if err != nil {
+		return nil, ErrNeedsReindex
+	}
 	if docCount == 0 {
 		return nil, nil
 	}
@@ -502,6 +532,12 @@ func ftsClearBucket(bucketToClear *Bucket) error {
 // ftsPruneRowID elimina rowid de todos los postings; las claves de
 // término que quedan vacías se borran. Recolecta las claves antes de
 // modificar (ForEach prohíbe mutar el bucket iterado).
+//
+// Escala: recorre TODOS los términos del índice (O(terms)) por cada rowid
+// podado, con un decode+encode de postings por término. Barato para
+// reemplazos puntuales (FTSIndex) y deletes aislados (FTSDelete); costoso
+// en reindex masivo o borrado por lotes — ahi preferir ReindexFTSClear +
+// re-agregar en vez de podar rowid por rowid.
 func ftsPruneRowID(terms *Bucket, rowid uint64) error {
 	var keys [][]byte
 	if err := terms.ForEach(func(k, v []byte) error {
@@ -611,10 +647,12 @@ func ftsDecodeUvarintValue(v []byte) (uint64, error) {
 	return n, nil
 }
 
-// ftsCfgGet lee un contador del bucket cfg (ausente → 0).
-func ftsCfgGet(cfg *Bucket, key []byte) uint64 {
-	v, _ := ftsDecodeUvarintValue(cfg.Get(key))
-	return v
+// ftsCfgGet lee un contador del bucket cfg: clave ausente → (0, nil)
+// (ausente no es corrupto); bytes malformados → error, y los callers lo
+// mapean a ErrNeedsReindex (metadata corrupta = índice sospechoso =
+// reindex, mismo sentinel que el version-key, NO retryable).
+func ftsCfgGet(cfg *Bucket, key []byte) (uint64, error) {
+	return ftsDecodeUvarintValue(cfg.Get(key))
 }
 
 // ftsCfgSet escribe un contador del bucket cfg.

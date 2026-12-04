@@ -1172,3 +1172,36 @@ func TestE2FTSSearchQStaleVersionFailClosed(t *testing.T) {
 		t.Fatalf("view: %v", err)
 	}
 }
+
+func TestE2FTSSearchQCorruptCfgFailClosed(t *testing.T) {
+	// R2-001 pin: corrupt _cfg counter (truncated uvarint 0xFF) must
+	// fail-closed with ErrNeedsReindex, not swallow to 0. Version key
+	// stays intact to isolate the counter-decode path.
+	db := openE2TestDB(t)
+	if err := db.Update(func(tx *Tx) error {
+		if err := tx.CreateFTSIndex([]byte("docs")); err != nil {
+			return err
+		}
+		return tx.FTSIndex([]byte("docs"), 1, "hola mundo")
+	}); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		cfg := tx.Bucket([]byte("_fts_docs_cfg"))
+		if cfg == nil {
+			return errors.New("missing cfg")
+		}
+		return cfg.Put([]byte("docs"), []byte{0xFF})
+	}); err != nil {
+		t.Fatalf("corrupt cfg: %v", err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		_, err := tx.FTSSearchQ([]byte("docs"), FTSQuery{Any: []string{"hola"}})
+		if !errors.Is(err, ErrNeedsReindex) {
+			t.Fatalf("FTSSearchQ corrupt docs: err = %v, want ErrNeedsReindex", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("view: %v", err)
+	}
+}
