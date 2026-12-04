@@ -40,6 +40,20 @@ Gneiss uses [semantic versioning](http://semver.org).
 API should not change between patch and minor releases.
 New minor versions may add additional features to the API.
 
+## Gneiss (this fork)
+
+Private fork of bbolt: same on-disk format (v1 readers ignore new
+buckets), plus additive Go APIs. Behavior is pinned by `seam_test.go`,
+`e2_test.go`, `cas_test.go` and the `BBOLT_VERIFY=all` suites in both
+freelist backends (`array`, `hashmap`).
+
+| Area | What | Source |
+| --- | --- | --- |
+| E2 API v2 | Context-aware Tx, `SeekPrefix`/`All` iterators, FTS index, `PutAndIndex` | `e2.go` |
+| CAS | `UpdateCAS`, `CreateOnly`, `UpdateCASWithRetry`, `PutAutoKey` | `cas.go` |
+| Seam (Astrin T2b) | `registry` / `delivery_queue` / `idempotency` buckets: upsert, scan, enqueue, claim (`ErrCASConflict` on conflict) | `seam.go` |
+| Bench | `bench --freelist-type array\|hashmap` selects the freelist backend | `cmd/gneiss` |
+
 ## Table of Contents
 
   - [Getting Started](#getting-started)
