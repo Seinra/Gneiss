@@ -520,6 +520,7 @@ Flags:
       --count int               (default 1000)
       --cpuprofile string
       --fill-percent float      (default 0.5)
+      --freelist-type string      freelist backend: array|hashmap (default "array")
       --gobench-output
   -h, --help                    help for bench
       --initial-mmap-size int   Set initial mmap size in bytes for database file.
