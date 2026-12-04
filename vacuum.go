@@ -50,6 +50,36 @@ var ErrVacuumOpenReaders = errors.New("gneiss: vacuum in-place requires no open 
 // stays uninterruptible there too: a blocked wait on the writer lock cannot
 // be cancelled, only the copy phase honours ctx (documented limit). v1
 // behavior is otherwise unchanged.
+
+// vacuumPostSwapFinalize runs the post-swap checks shared by VacuumInPlace
+// and VacuumInPlaceContext: clean check, entry-count match, writability
+// probe commit, and WAL re-drop (the probe commit makes the WAL redundant
+// again). The caller owns removeTmp: any error returned here must keep the
+// temp backup (removeTmp=false).
+func (db *DB) vacuumPostSwapFinalize(tmpPath string, srcCount uint64) error {
+	if err := vacuumCheckClean(db); err != nil {
+		return fmt.Errorf("vacuum: post-swap check failed, backup at %s: %w", tmpPath, err)
+	}
+	if n, err := vacuumCount(db); err != nil {
+		return fmt.Errorf("vacuum: post-swap count failed, backup at %s: %w", tmpPath, err)
+	} else if n != srcCount {
+		return fmt.Errorf("vacuum: post-swap count mismatch src=%d dst=%d, backup at %s",
+			srcCount, n, tmpPath)
+	}
+	if err := db.vacuumProbeWrite(tmpPath); err != nil {
+		return err
+	}
+	// The probe commit is durable in the meta page, so the WAL is redundant
+	// again: re-drop it to restore the zero-log post-vacuum invariant pinned
+	// by TestVacuumInPlaceCleansTemp / TestE2VacuumWALBoundary.
+	if db.wal != nil {
+		if err := db.resetWALAfterVacuum(); err != nil {
+			return fmt.Errorf("vacuum: post-probe wal reset failed, backup at %s: %w", tmpPath, err)
+		}
+	}
+	return nil
+}
+
 func (db *DB) VacuumInPlace(allowOpenReaders bool) error {
 	db.rwlock.Lock()
 	defer db.rwlock.Unlock()
@@ -101,30 +131,9 @@ func (db *DB) VacuumInPlace(allowOpenReaders bool) error {
 		removeTmp = false
 		return swapErr
 	}
-	if err := vacuumCheckClean(db); err != nil {
-		removeTmp = false
-		return fmt.Errorf("vacuum: post-swap check failed, backup at %s: %w", tmpPath, err)
-	}
-	if n, err := vacuumCount(db); err != nil {
-		removeTmp = false
-		return fmt.Errorf("vacuum: post-swap count failed, backup at %s: %w", tmpPath, err)
-	} else if n != srcCount {
-		removeTmp = false
-		return fmt.Errorf("vacuum: post-swap count mismatch src=%d dst=%d, backup at %s",
-			srcCount, n, tmpPath)
-	}
-	if err := db.vacuumProbeWrite(tmpPath); err != nil {
+	if err := db.vacuumPostSwapFinalize(tmpPath, srcCount); err != nil {
 		removeTmp = false
 		return err
-	}
-	// The probe commit is durable in the meta page, so the WAL is redundant
-	// again: re-drop it to restore the zero-log post-vacuum invariant pinned
-	// by TestVacuumInPlaceCleansTemp / TestE2VacuumWALBoundary.
-	if db.wal != nil {
-		if err := db.resetWALAfterVacuum(); err != nil {
-			removeTmp = false
-			return fmt.Errorf("vacuum: post-probe wal reset failed, backup at %s: %w", tmpPath, err)
-		}
 	}
 	return nil
 }
@@ -258,6 +267,8 @@ func (db *DB) vacuumProbeWrite(tmpPath string) error {
 		if err := tx.DeleteBucket([]byte(vacuumProbeBucket)); err != nil {
 			return err
 		}
+		// gofail: var vacuumProbeFail string
+		// return errors.New(vacuumProbeFail)
 		return tx.Commit()
 	}()
 	if probeErr != nil {

@@ -232,30 +232,9 @@ func (db *DB) VacuumInPlaceContext(ctx context.Context, allowOpenReaders bool, p
 		removeTmp = false
 		return swapErr
 	}
-	if err := vacuumCheckClean(db); err != nil {
-		removeTmp = false
-		return fmt.Errorf("vacuum: post-swap check failed, backup at %s: %w", tmpPath, err)
-	}
-	if n, err := vacuumCount(db); err != nil {
-		removeTmp = false
-		return fmt.Errorf("vacuum: post-swap count failed, backup at %s: %w", tmpPath, err)
-	} else if n != srcCount {
-		removeTmp = false
-		return fmt.Errorf("vacuum: post-swap count mismatch src=%d dst=%d, backup at %s",
-			srcCount, n, tmpPath)
-	}
-	if err := db.vacuumProbeWrite(tmpPath); err != nil {
+	if err := db.vacuumPostSwapFinalize(tmpPath, srcCount); err != nil {
 		removeTmp = false
 		return err
-	}
-	// The probe commit is durable in the meta page, so the WAL is redundant
-	// again: re-drop it to restore the zero-log post-vacuum invariant pinned
-	// by TestE2VacuumWALBoundary (same composition as VacuumInPlace).
-	if db.wal != nil {
-		if err := db.resetWALAfterVacuum(); err != nil {
-			removeTmp = false
-			return fmt.Errorf("vacuum: post-probe wal reset failed, backup at %s: %w", tmpPath, err)
-		}
 	}
 	return nil
 }
@@ -310,9 +289,8 @@ func (db *DB) e2ReplaceFileWith(ctx context.Context, tmpPath string, progress fu
 // vacuum vacuumVerifyCopiedBytes (definido en vacuum.go): el sitio Truncate
 // e2 está en este loop, así que la puerta debe estar aquí — un truncate sin
 // verificar es la forma de pérdida de datos que esto bloquea. El helper
-// sigue del lado vacuum (definición compartida, no una tercera copia) y la
-// cita del backup la agrega e2CopyImageBytes al envolver; esta llamada es
-// el único toque al núcleo.
+// sigue del lado vacuum (definición compartida, no una tercera copia); la
+// cita del backup la agrega e2ReplaceFileWith una sola vez al envolver.
 func (db *DB) e2CopyImageCore(tmpPath string, size int64, beforeFirst func() error, onChunk func(off int64)) error {
 	tmpFile, err := os.Open(tmpPath)
 	if err != nil {
@@ -362,18 +340,14 @@ func (db *DB) e2CopyImageCore(tmpPath string, size int64, beforeFirst func() err
 // e2CopyImageCore: solo agrega el aborto por ctx antes del primer byte
 // (error ctx sin envolver) y el reporte progress(done, total) nil-safe
 // tras cada chunk. Cancel-safe: tras iniciar la sobrescritura el ctx se
-// ignora para no dejar imagen torn. En error con el mapping abajo
-// conserva el tmp (removeTmp=false en el llamador) y el error cita su
-// path para recuperación, igual que el original.
+// ignora para no dejar imagen torn. No cita el backup: e2ReplaceFileWith
+// (único llamador) conserva el tmp (removeTmp=false) y cita una sola vez.
 func (db *DB) e2CopyImageBytes(ctx context.Context, tmpPath string, size int64, progress func(done, total uint64)) error {
 	var onChunk func(off int64)
 	if progress != nil {
 		onChunk = func(off int64) { progress(uint64(off), uint64(size)) }
 	}
-	if err := db.e2CopyImageCore(tmpPath, size, func() error { return ctx.Err() }, onChunk); err != nil {
-		return fmt.Errorf("vacuum: copy failed, backup at %s: %w", tmpPath, err)
-	}
-	return nil
+	return db.e2CopyImageCore(tmpPath, size, func() error { return ctx.Err() }, onChunk)
 }
 
 // ---------------------------------------------------------------------------

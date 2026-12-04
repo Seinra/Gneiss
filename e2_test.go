@@ -1417,3 +1417,41 @@ func TestE2FTSSearchQCorruptCfgFailClosed(t *testing.T) {
 		t.Fatalf("view: %v", err)
 	}
 }
+
+func TestVacuumPreflightRefusals(t *testing.T) {
+	dir := t.TempDir()
+	missing := dir + string(os.PathSeparator) + "nope.tmp"
+	if err := vacuumPreflightImage(missing, 100); err == nil {
+		t.Fatal("missing image: expected error, got nil")
+	}
+	empty, err := os.CreateTemp(dir, "empty-*.tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyPath := empty.Name()
+	if err := empty.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := vacuumPreflightImage(emptyPath, 0); err == nil {
+		t.Fatal("empty image with size 0: expected error, got nil")
+	}
+	sized, err := os.CreateTemp(dir, "sized-*.tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sizedPath := sized.Name()
+	if _, err := sized.Write(make([]byte, 64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sized.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := vacuumPreflightImage(sizedPath, 65); err == nil {
+		t.Fatal("size mismatch: expected error, got nil")
+	}
+	if err := vacuumPreflightImage(sizedPath, 64); err != nil {
+		t.Fatalf("matching size: expected nil, got %v", err)
+	}
+	// Preflight only stats: the live database is never touched, so there is
+	// no stored-state assertion to make beyond the error contract above.
+}

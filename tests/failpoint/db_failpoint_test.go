@@ -465,3 +465,49 @@ func readFreelistPageIds(path string) ([]common.Pgid, error) {
 
 	return p.FreelistPageIds(), nil
 }
+
+// TestFailpoint_VacuumProbeFail pins the post-swap probe fail-closed path:
+// an injected probe failure must cite the retained temp backup and leave
+// the live database untouched. Requires gofail enable (failpoint suite).
+func TestFailpoint_VacuumProbeFail(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "vac.db")
+	db, err := gneiss.Open(dbPath, 0600, nil)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		bkt, cerr := tx.CreateBucket([]byte("data"))
+		if cerr != nil {
+			return cerr
+		}
+		return bkt.Put([]byte("k"), []byte("v"))
+	}))
+	before, err := os.Stat(dbPath)
+	require.NoError(t, err)
+
+	require.NoError(t, gofail.Enable("vacuumProbeFail", `return("injected probe failure")`))
+	defer func() { _ = gofail.Disable("vacuumProbeFail") }()
+
+	probeErr := db.VacuumInPlace(false)
+	require.Error(t, probeErr)
+	require.ErrorContains(t, probeErr, ".gneiss-vacuum-")
+
+	// The temp backup is retained on probe failure (recovery path).
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var retained string
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".gneiss-vacuum-") && !strings.HasSuffix(e.Name(), ".wal") {
+			retained = e.Name()
+		}
+	}
+	require.NotEmpty(t, retained, "failed vacuum must retain the temp backup, dir: %v", entries)
+	require.ErrorContains(t, probeErr, retained, "error must cite the retained backup path")
+
+	// The live file keeps its pre-vacuum size: the probe runs post-swap on
+	// the rewritten image, and its failure changes no data file bytes.
+	after, err := os.Stat(dbPath)
+	require.NoError(t, err)
+	require.Equal(t, before.Size(), after.Size(), "failed probe must not change the live file")
+}
