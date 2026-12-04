@@ -94,7 +94,11 @@ func (tx *Tx) CreateFTSIndex(name []byte) error {
 		if err != nil {
 			return ErrNeedsReindex
 		}
-		if cfgBucket.Get(ftsCfgTokenizerVersionKey) == nil && docCount == 0 {
+		tokenCount, err := ftsCfgGet(cfgBucket, ftsCfgTokensKey)
+		if err != nil {
+			return ErrNeedsReindex
+		}
+		if cfgBucket.Get(ftsCfgTokenizerVersionKey) == nil && docCount == 0 && tokenCount == 0 {
 			if err := cfgBucket.Put(ftsCfgTokenizerVersionKey, []byte(ftsTokenizerVersion)); err != nil {
 				return err
 			}
