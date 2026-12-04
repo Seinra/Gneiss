@@ -502,11 +502,12 @@ func TestR1WAL_CheckpointKeepsPostMarkTail(t *testing.T) {
 // data.
 //
 // Honest scope: the barrier covers checkpoint-vs-checkpoint only. A
-// checkpoint overlapping a closing writer is excluded by design: Tx.close
-// clears db.rwtx without metalock (pre-existing split discipline; the
-// writer-side fix lives in tx.go, outside this task's edit surfaces), so
-// -race flags that overlap. The active-writer decision itself stays
-// single-threaded (TestR1WAL_CheckpointRejectsActiveWriter), ordering is
+// checkpoint overlapping a closing writer is metalock-serialized on both
+// sides (tx.close clears db.rwtx under metalock, same rwlock->metalock
+// order as beginRWTx), so -race stays clean; no dedicated overlap pin
+// exists, and the outcome (fail-closed or serialized truncate) is already
+// covered by the guard and ordering tests. The active-writer decision
+// itself stays single-threaded (TestR1WAL_CheckpointRejectsActiveWriter), ordering is
 // pinned by TestR1WAL_CheckpointKeepsPostMarkTail, and the allowed lock
 // order (metalock -> writer.mutex, never rwlock) is documented on
 // CheckpointWAL.

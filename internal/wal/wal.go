@@ -237,7 +237,7 @@ func scanCommitted(data []byte, pageSize int) ([]Committed, error) {
 			return records, nil
 		}
 		if magic := binary.LittleEndian.Uint32(data[position : position+magicSize]); magic != frameMagic {
-			return records, fmt.Errorf("wal: record at offset %d is not a frame: %w", position, ErrCorrupt)
+			return nil, fmt.Errorf("wal: record at offset %d is not a frame: %w", position, ErrCorrupt)
 		}
 		decoded, consumed, err := decodeFrame(data[position:], pageSize)
 		if err != nil {
