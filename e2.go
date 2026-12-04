@@ -607,8 +607,14 @@ func (tx *Tx) FTSSearchQ(name []byte, q FTSQuery) ([]FTSResult, error) {
 		return nil, nil
 	}
 
-	docCount := ftsCfgGet(cfg, ftsCfgDocsKey)
-	totalTokens := ftsCfgGet(cfg, ftsCfgTokensKey)
+	docCount, err := ftsCfgGet(cfg, ftsCfgDocsKey)
+	if err != nil {
+		return nil, ErrNeedsReindex
+	}
+	totalTokens, err := ftsCfgGet(cfg, ftsCfgTokensKey)
+	if err != nil {
+		return nil, ErrNeedsReindex
+	}
 	if docCount == 0 {
 		return nil, nil
 	}

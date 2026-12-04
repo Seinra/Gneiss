@@ -422,3 +422,43 @@ func TestFTSTokenEdgeCasesNoCrash(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []uint64{2}, ftsRowIDs(got))
 }
+
+func TestFTSCorruptCfgFailClosed(t *testing.T) {
+	// R2-001 pin: corrupt _cfg counter (truncated uvarint 0xFF) must
+	// fail-closed with ErrNeedsReindex, not swallow to 0. Version key
+	// stays intact to isolate the counter-decode path (a missing
+	// version would already fail via ftsCheckTokenizerVersion).
+	db, _ := openFTSTestDB(t)
+	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 1, "hola mundo"))
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		cfg := tx.Bucket([]byte("_fts_docs_cfg"))
+		if cfg == nil {
+			return errors.New("missing cfg")
+		}
+		return cfg.Put([]byte("docs"), []byte{0xFF})
+	}))
+	_, err := db.FTSSearch([]byte("docs"), "hola")
+	require.True(t, errors.Is(err, gneiss.ErrNeedsReindex), "FTSSearch corrupt docs: expected ErrNeedsReindex, got %v", err)
+}
+
+func TestFTSCreateCorruptCfgFailClosed(t *testing.T) {
+	// R2-001 pin (fresh-stamp path, fts.go CreateFTSIndex): corrupt docs
+	// counter + missing version must fail-closed, not stamp a fresh
+	// version over suspect metadata.
+	db, _ := openFTSTestDB(t)
+	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 1, "hola mundo"))
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		cfg := tx.Bucket([]byte("_fts_docs_cfg"))
+		if cfg == nil {
+			return errors.New("missing cfg")
+		}
+		if err := cfg.Delete([]byte("tokenizerVersion")); err != nil {
+			return err
+		}
+		return cfg.Put([]byte("docs"), []byte{0xFF})
+	}))
+	err := db.CreateFTSIndex([]byte("docs"))
+	require.True(t, errors.Is(err, gneiss.ErrNeedsReindex), "CreateFTSIndex corrupt docs: expected ErrNeedsReindex, got %v", err)
+}
