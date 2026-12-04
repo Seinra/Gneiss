@@ -2,6 +2,8 @@ package gneiss_test
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -10,6 +12,28 @@ import (
 	gneiss "github.com/Seinra/gneiss"
 	gerr "github.com/Seinra/gneiss/errors"
 )
+
+func mustFTS(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func ExampleDB_FTSSearch_spanish() {
+	dir, err := os.MkdirTemp("", "fts-example")
+	mustFTS(err)
+	defer func() { mustFTS(os.RemoveAll(dir)) }()
+	db, err := gneiss.Open(filepath.Join(dir, "ex.db"), 0600, nil)
+	mustFTS(err)
+	defer func() { mustFTS(db.Close()) }()
+	mustFTS(db.CreateFTSIndex([]byte("docs")))
+	mustFTS(db.FTSIndex([]byte("docs"), 1, "correr"))
+	mustFTS(db.FTSIndex([]byte("docs"), 2, "corriendo"))
+	res, err := db.FTSSearch([]byte("docs"), "corre")
+	mustFTS(err)
+	fmt.Println(len(res))
+	// Output: 2
+}
 
 func openFTSTestDB(t *testing.T) (*gneiss.DB, string) {
 	t.Helper()
@@ -139,10 +163,9 @@ func TestFTSReindexReplaces(t *testing.T) {
 }
 
 func TestFTSCJKLimitation(t *testing.T) {
-	// LIMITACIÓN DOCUMENTADA (MVP): el tokenizer solo reconoce
-	// alfanumérico ASCII + lowercase; los bytes no-ASCII (CJK, acentos)
-	// actúan como separadores, así que este texto no produce tokens y
-	// nunca matchea. Follow-up: tokenizer unicode.
+	// DOCUMENTADO FUERA DE SCOPE (S5): CJK corre como tokens (IsLetter los
+	// agrupa); sin claim de calidad, solo garantia de no-crash. El run completo
+	// es el token: la subcadena no matchea, el token exacto si.
 	db, _ := openFTSTestDB(t)
 	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
 	require.NoError(t, db.FTSIndex([]byte("docs"), 1, "日本語テスト"))
@@ -150,6 +173,10 @@ func TestFTSCJKLimitation(t *testing.T) {
 	got, err := db.FTSSearch([]byte("docs"), "日本語")
 	require.NoError(t, err)
 	require.Empty(t, got)
+
+	got, err = db.FTSSearch([]byte("docs"), "日本語テスト")
+	require.NoError(t, err)
+	require.Equal(t, []uint64{1}, ftsRowIDs(got))
 }
 
 func TestFTSPersistAndCheck(t *testing.T) {
@@ -261,4 +288,85 @@ func TestFTSMalformedPostingsFailClosed(t *testing.T) {
 		})
 	})
 	require.Error(t, serr, "corrupt postings must fail closed with an error")
+}
+
+func TestFTSSpanishStemmingConverges(t *testing.T) {
+	// Pines exactos del probe (TestStemProbe*): correr/corriendo/corre => corr;
+	// cancion/canción/canciones => cancion; agresivo/agresiva/agresividad => agres.
+	db, _ := openFTSTestDB(t)
+	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 1, "correr"))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 2, "corriendo"))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 3, "corre"))
+	for _, q := range []string{"correr", "corriendo", "corre", "corr"} {
+		got, err := db.FTSSearch([]byte("docs"), q)
+		require.NoError(t, err, "query %q", q)
+		require.ElementsMatch(t, []uint64{1, 2, 3}, ftsRowIDs(got), "query %q", q)
+	}
+	require.NoError(t, db.CreateFTSIndex([]byte("songs")))
+	require.NoError(t, db.FTSIndex([]byte("songs"), 1, "canción"))
+	require.NoError(t, db.FTSIndex([]byte("songs"), 2, "cancion"))
+	require.NoError(t, db.FTSIndex([]byte("songs"), 3, "canciones"))
+	for _, q := range []string{"cancion", "canción", "canciones"} {
+		got, err := db.FTSSearch([]byte("songs"), q)
+		require.NoError(t, err, "query %q", q)
+		require.ElementsMatch(t, []uint64{1, 2, 3}, ftsRowIDs(got), "query %q", q)
+	}
+	require.NoError(t, db.CreateFTSIndex([]byte("aggr")))
+	require.NoError(t, db.FTSIndex([]byte("aggr"), 1, "agresivo"))
+	require.NoError(t, db.FTSIndex([]byte("aggr"), 2, "agresiva"))
+	require.NoError(t, db.FTSIndex([]byte("aggr"), 3, "agresividad"))
+	for _, q := range []string{"agresivo", "agresiva", "agresividad", "agres"} {
+		got, err := db.FTSSearch([]byte("aggr"), q)
+		require.NoError(t, err, "query %q", q)
+		require.ElementsMatch(t, []uint64{1, 2, 3}, ftsRowIDs(got), "query %q", q)
+	}
+	require.NoError(t, db.FTSIndex([]byte("aggr"), 4, "agresor"))
+	got, err := db.FTSSearch([]byte("aggr"), "agresor")
+	require.NoError(t, err)
+	require.Equal(t, []uint64{4}, ftsRowIDs(got))
+}
+
+func TestFTSVersionMismatchFailClosed(t *testing.T) {
+	db, _ := openFTSTestDB(t)
+	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 1, "hola mundo"))
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		cfg := tx.Bucket([]byte("_fts_docs_cfg"))
+		if cfg == nil {
+			return errors.New("missing cfg")
+		}
+		return cfg.Delete([]byte("tokenizerVersion"))
+	}))
+	err := db.FTSIndex([]byte("docs"), 2, "hola")
+	require.True(t, errors.Is(err, gneiss.ErrNeedsReindex), "expected ErrNeedsReindex, got %v", err)
+	_, err = db.FTSSearch([]byte("docs"), "hola")
+	require.True(t, errors.Is(err, gneiss.ErrNeedsReindex), "expected ErrNeedsReindex, got %v", err)
+	_, err = db.FTSSearch([]byte("docs"), "hola")
+	require.True(t, errors.Is(err, gneiss.ErrNeedsReindex), "second attempt must still fail-closed")
+	require.False(t, errors.Is(err, gerr.ErrBucketNotFound))
+}
+
+func TestFTSReindexClearRoundtrip(t *testing.T) {
+	db, _ := openFTSTestDB(t)
+	require.NoError(t, db.CreateFTSIndex([]byte("docs")))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 1, "correr"))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 2, "canción"))
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		return tx.Bucket([]byte("_fts_docs_cfg")).Delete([]byte("tokenizerVersion"))
+	}))
+	_, err := db.FTSSearch([]byte("docs"), "correr")
+	require.True(t, errors.Is(err, gneiss.ErrNeedsReindex))
+	require.NoError(t, db.ReindexFTSClear([]byte("docs")))
+	got, err := db.FTSSearch([]byte("docs"), "correr")
+	require.NoError(t, err)
+	require.Empty(t, got)
+	require.NoError(t, db.FTSIndex([]byte("docs"), 1, "correr"))
+	require.NoError(t, db.FTSIndex([]byte("docs"), 2, "canción"))
+	got, err = db.FTSSearch([]byte("docs"), "corriendo")
+	require.NoError(t, err)
+	require.Equal(t, []uint64{1}, ftsRowIDs(got))
+	got, err = db.FTSSearch([]byte("docs"), "cancion")
+	require.NoError(t, err)
+	require.Equal(t, []uint64{2}, ftsRowIDs(got))
 }
