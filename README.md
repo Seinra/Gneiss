@@ -39,11 +39,14 @@ Shopify and Heroku use Bolt-backed services every day.
 Gneiss uses [semantic versioning](http://semver.org).
 API should not change between patch and minor releases.
 New minor versions may add additional features to the API.
+New major versions may remove previously exported API (v2.0.0 removed the
+array freelist backend; see `CHANGELOG/CHANGELOG-2.0.md`).
 
 ## Gneiss (this fork)
 
 Private fork of bbolt: same on-disk format (v1 readers ignore new
-buckets), plus additive Go APIs. Behavior is pinned by `seam_test.go`,
+buckets), plus evolved Go APIs (v2.0.0 removed the array freelist backend;
+see `CHANGELOG/CHANGELOG-2.0.md`). Behavior is pinned by `seam_test.go`,
 `e2_test.go`, `cas_test.go` and the `BBOLT_VERIFY=all` suite (single `hashmap` backend).
 
 | Area | What | Source |
