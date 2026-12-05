@@ -8,7 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/Seinra/gneiss/internal/common"
+	"github.com/Seinra/gneiss/v2/internal/common"
 )
 
 // TestTx_recursivelyCheckBucket ensures that checking all buckets reaches

@@ -1,6 +1,6 @@
 package gneiss
 
-import "github.com/Seinra/gneiss/errors"
+import "github.com/Seinra/gneiss/v2/errors"
 
 // These errors can be returned when opening or calling methods on a DB.
 var (

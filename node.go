@@ -6,8 +6,8 @@ import (
 	"sort"
 	"unsafe"
 
-	"github.com/Seinra/gneiss/internal/common"
-	"github.com/Seinra/gneiss/internal/pagecodec"
+	"github.com/Seinra/gneiss/v2/internal/common"
+	"github.com/Seinra/gneiss/v2/internal/pagecodec"
 )
 
 // node represents an in-memory, deserialized page.

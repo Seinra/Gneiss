@@ -8,8 +8,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/Seinra/gneiss/cmd/gneiss/command"
-	"github.com/Seinra/gneiss/internal/btesting"
+	"github.com/Seinra/gneiss/v2/cmd/gneiss/command"
+	"github.com/Seinra/gneiss/v2/internal/btesting"
 )
 
 // Ensure the "info" command can print information about a database.

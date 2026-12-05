@@ -7,9 +7,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/Seinra/gneiss/cmd/gneiss/command"
-	"github.com/Seinra/gneiss/internal/btesting"
-	"github.com/Seinra/gneiss/internal/guts_cli"
+	"github.com/Seinra/gneiss/v2/cmd/gneiss/command"
+	"github.com/Seinra/gneiss/v2/internal/btesting"
+	"github.com/Seinra/gneiss/v2/internal/guts_cli"
 )
 
 func TestCheckCommand_Run(t *testing.T) {

@@ -8,8 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	gneiss "github.com/Seinra/gneiss"
-	"github.com/Seinra/gneiss/internal/btesting"
+	gneiss "github.com/Seinra/gneiss/v2"
+	"github.com/Seinra/gneiss/v2/internal/btesting"
 )
 
 func TestSimulate_1op_1p(t *testing.T)     { testSimulate(t, nil, 1, 1, 1) }

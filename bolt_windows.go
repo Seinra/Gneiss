@@ -9,8 +9,8 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"github.com/Seinra/gneiss/errors"
-	"github.com/Seinra/gneiss/internal/common"
+	"github.com/Seinra/gneiss/v2/errors"
+	"github.com/Seinra/gneiss/v2/internal/common"
 )
 
 // fdatasync flushes written data to a file descriptor.

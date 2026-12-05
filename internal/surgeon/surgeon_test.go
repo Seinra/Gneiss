@@ -9,12 +9,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	gneiss "github.com/Seinra/gneiss"
-	"github.com/Seinra/gneiss/internal/btesting"
-	"github.com/Seinra/gneiss/internal/common"
-	"github.com/Seinra/gneiss/internal/guts_cli"
-	"github.com/Seinra/gneiss/internal/pagecodec"
-	"github.com/Seinra/gneiss/internal/surgeon"
+	gneiss "github.com/Seinra/gneiss/v2"
+	"github.com/Seinra/gneiss/v2/internal/btesting"
+	"github.com/Seinra/gneiss/v2/internal/common"
+	"github.com/Seinra/gneiss/v2/internal/guts_cli"
+	"github.com/Seinra/gneiss/v2/internal/pagecodec"
+	"github.com/Seinra/gneiss/v2/internal/surgeon"
 )
 
 func TestRevertMetaPage(t *testing.T) {

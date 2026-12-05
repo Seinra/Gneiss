@@ -3,8 +3,8 @@ package gneiss
 import (
 	"fmt"
 
-	"github.com/Seinra/gneiss/errors"
-	"github.com/Seinra/gneiss/internal/common"
+	"github.com/Seinra/gneiss/v2/errors"
+	"github.com/Seinra/gneiss/v2/internal/common"
 )
 
 // Cursor represents an iterator that can traverse over all key/value pairs in a bucket

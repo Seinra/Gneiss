@@ -9,8 +9,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	gneiss "github.com/Seinra/gneiss"
-	gerr "github.com/Seinra/gneiss/errors"
+	gneiss "github.com/Seinra/gneiss/v2"
+	gerr "github.com/Seinra/gneiss/v2/errors"
 )
 
 func mustFTS(err error) {

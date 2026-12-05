@@ -5,7 +5,7 @@ import (
 	"sort"
 	"unsafe"
 
-	"github.com/Seinra/gneiss/internal/common"
+	"github.com/Seinra/gneiss/v2/internal/common"
 )
 
 // codec encodes and decodes page ids into and from a freelist page.

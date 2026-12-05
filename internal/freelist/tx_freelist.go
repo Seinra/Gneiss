@@ -6,7 +6,7 @@ import (
 	"slices"
 	"sort"
 
-	"github.com/Seinra/gneiss/internal/common"
+	"github.com/Seinra/gneiss/v2/internal/common"
 )
 
 type txPending struct {

@@ -8,10 +8,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	gneiss "github.com/Seinra/gneiss"
-	"github.com/Seinra/gneiss/cmd/gneiss/command"
-	"github.com/Seinra/gneiss/internal/btesting"
-	"github.com/Seinra/gneiss/internal/common"
+	gneiss "github.com/Seinra/gneiss/v2"
+	"github.com/Seinra/gneiss/v2/cmd/gneiss/command"
+	"github.com/Seinra/gneiss/v2/internal/btesting"
+	"github.com/Seinra/gneiss/v2/internal/common"
 )
 
 func TestSurgery_Meta_Validate(t *testing.T) {

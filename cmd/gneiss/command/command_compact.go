@@ -8,7 +8,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
-	gneiss "github.com/Seinra/gneiss"
+	gneiss "github.com/Seinra/gneiss/v2"
 )
 
 type compactOptions struct {

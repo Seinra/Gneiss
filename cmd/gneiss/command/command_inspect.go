@@ -7,7 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	gneiss "github.com/Seinra/gneiss"
+	gneiss "github.com/Seinra/gneiss/v2"
 )
 
 func newInspectCommand() *cobra.Command {

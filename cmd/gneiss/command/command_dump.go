@@ -8,7 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/Seinra/gneiss/internal/guts_cli"
+	"github.com/Seinra/gneiss/v2/internal/guts_cli"
 )
 
 func newDumpCommand() *cobra.Command {

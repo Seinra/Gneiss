@@ -6,8 +6,8 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
-	gneiss "github.com/Seinra/gneiss"
-	"github.com/Seinra/gneiss/internal/guts_cli"
+	gneiss "github.com/Seinra/gneiss/v2"
+	"github.com/Seinra/gneiss/v2/internal/guts_cli"
 )
 
 type checkOptions struct {

@@ -8,7 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	gneiss "github.com/Seinra/gneiss"
+	gneiss "github.com/Seinra/gneiss/v2"
 )
 
 // seedVacuumDB creates a deterministic DB: a small "keep" bucket whose

@@ -7,7 +7,7 @@ import (
 	"slices"
 	"sort"
 
-	"github.com/Seinra/gneiss/internal/common"
+	"github.com/Seinra/gneiss/v2/internal/common"
 )
 
 // pidSet holds the set of starting pgids which have the same span size

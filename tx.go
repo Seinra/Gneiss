@@ -12,9 +12,9 @@ import (
 	"time"
 	"unsafe"
 
-	berrors "github.com/Seinra/gneiss/errors"
-	"github.com/Seinra/gneiss/internal/common"
-	"github.com/Seinra/gneiss/internal/wal"
+	berrors "github.com/Seinra/gneiss/v2/errors"
+	"github.com/Seinra/gneiss/v2/internal/common"
+	"github.com/Seinra/gneiss/v2/internal/wal"
 )
 
 // Tx represents a read-only or read/write transaction on the database.

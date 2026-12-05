@@ -10,9 +10,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	gneiss "github.com/Seinra/gneiss"
-	"github.com/Seinra/gneiss/cmd/gneiss/command"
-	"github.com/Seinra/gneiss/internal/btesting"
+	gneiss "github.com/Seinra/gneiss/v2"
+	"github.com/Seinra/gneiss/v2/cmd/gneiss/command"
+	"github.com/Seinra/gneiss/v2/internal/btesting"
 )
 
 // Ensure the "stats" command executes correctly with an empty database.

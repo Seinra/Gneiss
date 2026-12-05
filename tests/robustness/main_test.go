@@ -7,7 +7,7 @@ import (
 	"os"
 	"testing"
 
-	testutils "github.com/Seinra/gneiss/tests/utils"
+	testutils "github.com/Seinra/gneiss/v2/tests/utils"
 )
 
 func TestMain(m *testing.M) {

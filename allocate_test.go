@@ -3,8 +3,8 @@ package gneiss
 import (
 	"testing"
 
-	"github.com/Seinra/gneiss/internal/common"
-	"github.com/Seinra/gneiss/internal/freelist"
+	"github.com/Seinra/gneiss/v2/internal/common"
+	"github.com/Seinra/gneiss/v2/internal/freelist"
 )
 
 func TestTx_allocatePageStats(t *testing.T) {

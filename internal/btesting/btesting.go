@@ -12,7 +12,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	gneiss "github.com/Seinra/gneiss"
+	gneiss "github.com/Seinra/gneiss/v2"
 )
 
 var statsFlag = flag.Bool("stats", false, "show performance stats")

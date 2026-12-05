@@ -6,9 +6,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	gneiss "github.com/Seinra/gneiss"
-	"github.com/Seinra/gneiss/internal/common"
-	"github.com/Seinra/gneiss/internal/surgeon"
+	gneiss "github.com/Seinra/gneiss/v2"
+	"github.com/Seinra/gneiss/v2/internal/common"
+	"github.com/Seinra/gneiss/v2/internal/surgeon"
 )
 
 func newSurgeryFreelistCommand() *cobra.Command {

@@ -1,8 +1,8 @@
 package gneiss_test
 
 import (
-	gneiss "github.com/Seinra/gneiss"
-	"github.com/Seinra/gneiss/internal/common"
+	gneiss "github.com/Seinra/gneiss/v2"
+	"github.com/Seinra/gneiss/v2/internal/common"
 )
 
 // `dumpBucket` dumps all the data, including both key/value data

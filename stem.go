@@ -3,7 +3,7 @@ package gneiss
 import (
 	"strings"
 
-	spanish "github.com/Seinra/gneiss/internal/stem/spanish"
+	spanish "github.com/Seinra/gneiss/v2/internal/stem/spanish"
 )
 
 // StemSpanish stems a single Spanish token with the vendored Snowball
