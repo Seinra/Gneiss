@@ -3,7 +3,7 @@ package gneiss_test
 import (
 	"testing"
 
-	gneiss "github.com/Seinra/gneiss"
+	gneiss "github.com/Seinra/gneiss/v2"
 )
 
 func TestSimulateNoFreeListSync_1op_1p(t *testing.T) {

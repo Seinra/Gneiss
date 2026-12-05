@@ -47,7 +47,7 @@ import (
 	"slices"
 	"sync"
 
-	berrors "github.com/Seinra/gneiss/errors"
+	berrors "github.com/Seinra/gneiss/v2/errors"
 )
 
 // Magic values identifying WAL records on disk.

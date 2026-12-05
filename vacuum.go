@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	berrors "github.com/Seinra/gneiss/errors"
+	berrors "github.com/Seinra/gneiss/v2/errors"
 )
 
 // ErrVacuumOpenReaders is returned by VacuumInPlace when the database has

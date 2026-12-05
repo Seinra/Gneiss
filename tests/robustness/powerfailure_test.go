@@ -23,7 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
-	"github.com/Seinra/gneiss/tests/dmflakey"
+	"github.com/Seinra/gneiss/v2/tests/dmflakey"
 )
 
 var panicFailpoints = []string{

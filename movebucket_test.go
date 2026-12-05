@@ -9,9 +9,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/Seinra/gneiss"
-	"github.com/Seinra/gneiss/errors"
-	"github.com/Seinra/gneiss/internal/btesting"
+	"github.com/Seinra/gneiss/v2"
+	"github.com/Seinra/gneiss/v2/errors"
+	"github.com/Seinra/gneiss/v2/internal/btesting"
 )
 
 func TestTx_MoveBucket(t *testing.T) {

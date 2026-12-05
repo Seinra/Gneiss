@@ -8,7 +8,7 @@ import (
 	"io"
 	"os"
 
-	"github.com/Seinra/gneiss/internal/common"
+	"github.com/Seinra/gneiss/v2/internal/common"
 )
 
 var (

@@ -21,11 +21,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	gneiss "github.com/Seinra/gneiss"
-	berrors "github.com/Seinra/gneiss/errors"
-	"github.com/Seinra/gneiss/internal/btesting"
-	"github.com/Seinra/gneiss/internal/common"
-	"github.com/Seinra/gneiss/internal/wal"
+	gneiss "github.com/Seinra/gneiss/v2"
+	berrors "github.com/Seinra/gneiss/v2/errors"
+	"github.com/Seinra/gneiss/v2/internal/btesting"
+	"github.com/Seinra/gneiss/v2/internal/common"
+	"github.com/Seinra/gneiss/v2/internal/wal"
 )
 
 // pageSize is the size of one page in the data file.

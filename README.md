@@ -1,8 +1,8 @@
 Gneiss
 =====
 
-[![Go Report Card](https://goreportcard.com/badge/github.com/Seinra/gneiss?style=flat-square)](https://goreportcard.com/report/github.com/Seinra/gneiss)
-[![Go Reference](https://pkg.go.dev/badge/github.com/Seinra/gneiss.svg)](https://pkg.go.dev/github.com/Seinra/gneiss)
+[![Go Report Card](https://goreportcard.com/badge/github.com/Seinra/gneiss/v2?style=flat-square)](https://goreportcard.com/report/github.com/Seinra/gneiss/v2)
+[![Go Reference](https://pkg.go.dev/badge/github.com/Seinra/gneiss/v2.svg)](https://pkg.go.dev/github.com/Seinra/gneiss/v2)
 [![Releases](https://img.shields.io/github/release/Seinra/Gneiss/all.svg?style=flat-square)](https://github.com/Seinra/Gneiss/releases)
 [![LICENSE](https://img.shields.io/github/license/Seinra/Gneiss.svg?style=flat-square)](https://github.com/Seinra/Gneiss/blob/main/LICENSE)
 
@@ -94,21 +94,21 @@ see `CHANGELOG/CHANGELOG-2.0.md`). Behavior is pinned by `seam_test.go`,
 
 To start using `gneiss`, install Go and run `go get`:
 ```sh
-$ go get github.com/Seinra/gneiss@latest
+$ go get github.com/Seinra/gneiss/v2@latest
 ```
 
 This will retrieve the library and update your `go.mod` and `go.sum` files.
 
 To run the command line utility, execute:
 ```sh
-$ go run github.com/Seinra/gneiss/cmd/gneiss@latest
+$ go run github.com/Seinra/gneiss/v2/cmd/gneiss@latest
 ```
 
 Run `go install` to install the `gneiss` command line utility into
 your `$GOBIN` path, which defaults to `$GOPATH/bin` or `$HOME/go/bin` if the
 `GOPATH` environment variable is not set.
 ```sh
-$ go install github.com/Seinra/gneiss/cmd/gneiss@latest
+$ go install github.com/Seinra/gneiss/v2/cmd/gneiss@latest
 ```
 
 ### Importing Gneiss
@@ -116,7 +116,7 @@ $ go install github.com/Seinra/gneiss/cmd/gneiss@latest
 To use Gneiss as an embedded key-value store, import as:
 
 ```go
-import bolt "github.com/Seinra/gneiss"
+import bolt "github.com/Seinra/gneiss/v2"
 
 db, err := bolt.Open(path, 0600, nil)
 if err != nil {
@@ -139,7 +139,7 @@ package main
 import (
 	"log"
 
-	bolt "github.com/Seinra/gneiss"
+	bolt "github.com/Seinra/gneiss/v2"
 )
 
 func main() {
@@ -624,7 +624,7 @@ this from a read-only transaction, it will perform a hot backup and not block
 your other database reads and writes.
 
 By default, it will use a regular file handle which will utilize the operating
-system's page cache. See the [`Tx`](https://godoc.org/github.com/Seinra/gneiss#Tx)
+system's page cache. See the [`Tx`](https://godoc.org/github.com/Seinra/gneiss/v2#Tx)
 documentation for information about optimizing for larger-than-RAM datasets.
 
 One common use case is to backup over HTTP so you can use tools like `cURL` to

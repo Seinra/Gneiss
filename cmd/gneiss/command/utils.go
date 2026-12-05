@@ -10,8 +10,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	gneiss "github.com/Seinra/gneiss"
-	berrors "github.com/Seinra/gneiss/errors"
+	gneiss "github.com/Seinra/gneiss/v2"
+	berrors "github.com/Seinra/gneiss/v2/errors"
 )
 
 func checkSourceDBPath(srcPath string) (os.FileInfo, error) {

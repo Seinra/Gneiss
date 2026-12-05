@@ -9,8 +9,8 @@ import (
 	"os"
 	"path/filepath"
 
-	gneiss "github.com/Seinra/gneiss"
-	gerr "github.com/Seinra/gneiss/errors"
+	gneiss "github.com/Seinra/gneiss/v2"
+	gerr "github.com/Seinra/gneiss/v2/errors"
 )
 
 func mustSeam(err error) {

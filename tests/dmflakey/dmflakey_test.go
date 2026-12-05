@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
-	testutils "github.com/Seinra/gneiss/tests/utils"
+	testutils "github.com/Seinra/gneiss/v2/tests/utils"
 )
 
 func TestMain(m *testing.M) {

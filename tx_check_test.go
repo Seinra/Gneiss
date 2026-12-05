@@ -11,12 +11,12 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/Seinra/gneiss"
-	"github.com/Seinra/gneiss/cmd/gneiss/command"
-	"github.com/Seinra/gneiss/internal/btesting"
-	"github.com/Seinra/gneiss/internal/common"
-	"github.com/Seinra/gneiss/internal/guts_cli"
-	"github.com/Seinra/gneiss/internal/pagecodec"
+	"github.com/Seinra/gneiss/v2"
+	"github.com/Seinra/gneiss/v2/cmd/gneiss/command"
+	"github.com/Seinra/gneiss/v2/internal/btesting"
+	"github.com/Seinra/gneiss/v2/internal/common"
+	"github.com/Seinra/gneiss/v2/internal/guts_cli"
+	"github.com/Seinra/gneiss/v2/internal/pagecodec"
 )
 
 func TestTx_Check_CorruptPage(t *testing.T) {
@@ -285,7 +285,7 @@ func checkerGoroutineRunning() bool {
 	for {
 		n := runtime.Stack(buf, true)
 		if n < len(buf) {
-			return strings.Contains(string(buf[:n]), "github.com/Seinra/gneiss.(*Tx).check(")
+			return strings.Contains(string(buf[:n]), "github.com/Seinra/gneiss/v2.(*Tx).check(")
 		}
 		buf = make([]byte, 2*len(buf))
 	}

@@ -48,7 +48,7 @@ import (
 	"sort"
 	"time"
 
-	berrors "github.com/Seinra/gneiss/errors"
+	berrors "github.com/Seinra/gneiss/v2/errors"
 )
 
 // ---------------------------------------------------------------------------

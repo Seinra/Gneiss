@@ -19,7 +19,7 @@ import (
 
 	"github.com/pierrec/lz4/v4"
 
-	"github.com/Seinra/gneiss/internal/common"
+	"github.com/Seinra/gneiss/v2/internal/common"
 )
 
 const (

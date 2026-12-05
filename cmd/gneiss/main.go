@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/Seinra/gneiss/cmd/gneiss/command"
+	"github.com/Seinra/gneiss/v2/cmd/gneiss/command"
 )
 
 func main() {

@@ -9,8 +9,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/Seinra/gneiss/errors"
-	"github.com/Seinra/gneiss/internal/common"
+	"github.com/Seinra/gneiss/v2/errors"
+	"github.com/Seinra/gneiss/v2/internal/common"
 )
 
 func TestOpenWithPreLoadFreelist(t *testing.T) {

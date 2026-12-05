@@ -7,9 +7,9 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
-	"github.com/Seinra/gneiss/internal/common"
-	"github.com/Seinra/gneiss/internal/guts_cli"
-	"github.com/Seinra/gneiss/internal/pagecodec"
+	"github.com/Seinra/gneiss/v2/internal/common"
+	"github.com/Seinra/gneiss/v2/internal/guts_cli"
+	"github.com/Seinra/gneiss/v2/internal/pagecodec"
 )
 
 type getPageOptions struct {

@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	berrors "github.com/Seinra/gneiss/errors"
+	berrors "github.com/Seinra/gneiss/v2/errors"
 )
 
 // CAS helpers (T6, S2): compare-and-swap on plain keys with no format,

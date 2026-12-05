@@ -11,10 +11,10 @@ import (
 	"time"
 	"unsafe"
 
-	berrors "github.com/Seinra/gneiss/errors"
-	"github.com/Seinra/gneiss/internal/common"
-	fl "github.com/Seinra/gneiss/internal/freelist"
-	"github.com/Seinra/gneiss/internal/wal"
+	berrors "github.com/Seinra/gneiss/v2/errors"
+	"github.com/Seinra/gneiss/v2/internal/common"
+	fl "github.com/Seinra/gneiss/v2/internal/freelist"
+	"github.com/Seinra/gneiss/v2/internal/wal"
 )
 
 // The time elapsed between consecutive file locking attempts. 50ms is
@@ -543,7 +543,7 @@ func (db *DB) validateFreelist() error {
 			return fmt.Errorf("freelist page id %d is at or above the high-water mark %d", id, highWaterMark)
 		}
 		if _, ok := seen[id]; ok {
-			// Defense-in-depth: unreachable via the public API on the span
+			// Defense-in-depth: unreachable via the public API on the hashmap
 			// backend (init merges spans; Free panics on any free/pending
 			// overlap — see
 			// TestValidateFreelistDuplicateUnreachableByConstruction).

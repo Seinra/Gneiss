@@ -11,7 +11,7 @@ import (
 	"sync"
 	"testing"
 
-	berrors "github.com/Seinra/gneiss/errors"
+	berrors "github.com/Seinra/gneiss/v2/errors"
 )
 
 // openE2TestDB abre una base temporal para las pruebas E2.

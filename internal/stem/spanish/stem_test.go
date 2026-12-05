@@ -7,7 +7,7 @@ package spanish_test
 import (
 	"testing"
 
-	spanish "github.com/Seinra/gneiss/internal/stem/spanish"
+	spanish "github.com/Seinra/gneiss/v2/internal/stem/spanish"
 )
 
 func TestStemWordPins(t *testing.T) {

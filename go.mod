@@ -1,4 +1,4 @@
-module github.com/Seinra/gneiss
+module github.com/Seinra/gneiss/v2
 
 go 1.27
 

@@ -3,7 +3,7 @@ package command
 import (
 	"github.com/spf13/cobra"
 
-	"github.com/Seinra/gneiss/version"
+	"github.com/Seinra/gneiss/v2/version"
 )
 
 const (

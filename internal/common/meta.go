@@ -6,7 +6,7 @@ import (
 	"io"
 	"unsafe"
 
-	"github.com/Seinra/gneiss/errors"
+	"github.com/Seinra/gneiss/v2/errors"
 )
 
 type Meta struct {

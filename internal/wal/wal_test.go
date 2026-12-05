@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	berrors "github.com/Seinra/gneiss/errors"
+	berrors "github.com/Seinra/gneiss/v2/errors"
 )
 
 const walUnitPageSize = 4096

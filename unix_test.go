@@ -8,8 +8,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	gneiss "github.com/Seinra/gneiss"
-	"github.com/Seinra/gneiss/internal/btesting"
+	gneiss "github.com/Seinra/gneiss/v2"
+	"github.com/Seinra/gneiss/v2/internal/btesting"
 )
 
 func TestMlock_DbOpen(t *testing.T) {

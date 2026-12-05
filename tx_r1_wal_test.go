@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	berrors "github.com/Seinra/gneiss/errors"
-	"github.com/Seinra/gneiss/internal/wal"
+	berrors "github.com/Seinra/gneiss/v2/errors"
+	"github.com/Seinra/gneiss/v2/internal/wal"
 )
 
 const (

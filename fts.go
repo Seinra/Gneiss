@@ -8,8 +8,8 @@ import (
 	"sort"
 	"unicode"
 
-	berrors "github.com/Seinra/gneiss/errors"
-	spanish "github.com/Seinra/gneiss/internal/stem/spanish"
+	berrors "github.com/Seinra/gneiss/v2/errors"
+	spanish "github.com/Seinra/gneiss/v2/internal/stem/spanish"
 )
 
 // FTS E1 (S1+S2): índice invertido en buckets propios + API explícita.

@@ -1,6 +1,6 @@
 BRANCH=`git rev-parse --abbrev-ref HEAD`
 COMMIT=`git rev-parse --short HEAD`
-GOLDFLAGS="-X github.com/Seinra/gneiss/version.Branch=$(BRANCH) -X github.com/Seinra/gneiss/version.Commit=$(COMMIT)"
+GOLDFLAGS="-X github.com/Seinra/gneiss/v2/version.Branch=$(BRANCH) -X github.com/Seinra/gneiss/v2/version.Commit=$(COMMIT)"
 GOFILES=$(shell find . -name \*.go)
 REPOSITORY_ROOT := $(shell git rev-parse --show-toplevel)
 GOTOOLCHAIN ?= go$(shell cat $(REPOSITORY_ROOT)/.go-version)
