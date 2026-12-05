@@ -487,10 +487,11 @@ Usage:
   bbolt compact [options] -o <dst-bbolt-file> <src-bbolt-file> [flags]
 
 Flags:
-  -h, --help              help for compact
+  -h, --help                   help for compact
       --no-sync
   -o, --output string
-      --tx-max-size int   (default 65536)
+      --tx-max-size int          (default 65536)
+      --progress-interval uint   report progress every N entries copied (0 disables progress reports) (default 100000)
 ```
 
 Example:
@@ -501,6 +502,12 @@ Example:
   ```
 
   - It will create a compacted database file: `db.compact` at given path.
+
+  Verification is mandatory and always on: after the copy, the command runs a
+  clean `Check` on the destination and requires its entry count (buckets plus
+  keys) to equal the count observed during the walk. There is no `--verify`
+  flag — a successful `... -> ... bytes (gain=...)` line means verification
+  passed.
 
 ### bench
 
