@@ -154,8 +154,7 @@ func (db *DB) compactToTemp() (string, uint64, error) {
 	}
 
 	tmpDB, err := Open(tmpPath, 0o600, &Options{
-		PageSize:     db.pageSize,
-		FreelistType: db.FreelistType,
+		PageSize: db.pageSize,
 	})
 	if err != nil {
 		_ = os.Remove(tmpPath)
@@ -442,7 +441,7 @@ func (db *DB) copyImageBytes(tmpPath string, size int64) error {
 // page layout, so the stale maps are dropped, not reused. Runtime-only state
 // (batch cursor, reader window) restarts empty, which is always safe.
 func (db *DB) rebuildFreelistAfterVacuum() {
-	fresh := newFreelist(db.FreelistType)
+	fresh := newFreelist()
 	fresh.Read(db.page(db.meta().Freelist()))
 	if batcher, ok := fresh.(interface{ SetMaxReleaseBatch(int) }); ok {
 		batcher.SetMaxReleaseBatch(db.MaxReleaseBatch)

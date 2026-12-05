@@ -4,12 +4,8 @@ commands:
   # probe via version, no env (env miente sin GOPATH)
   - command: "go version"
     backend: exec
-  # suite hashmap: paridad make test, -count=1 anti-cache
-  - command: BBOLT_VERIFY=all TEST_FREELIST_TYPE=hashmap
-      go test -count=1 -timeout 30m . ./internal/... ./cmd/gneiss/...
-    backend: exec
-  # suite array: segunda variante (paridad freelist dual)
-  - command: BBOLT_VERIFY=all TEST_FREELIST_TYPE=array
+  # suite: paridad make test, -count=1 anti-cache (backend unico hashmap)
+  - command: BBOLT_VERIFY=all
       go test -count=1 -timeout 30m . ./internal/... ./cmd/gneiss/...
     backend: exec
   # leg wasm: portabilidad compile-only (build+vet GOOS=js GOARCH=wasm).

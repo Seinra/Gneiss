@@ -237,13 +237,6 @@ func mustOpenDB(t *testing.T, dbPath string, o *gneiss.Options) *gneiss.DB {
 		o = gneiss.DefaultOptions
 	}
 
-	freelistType := gneiss.FreelistArrayType
-	if env := os.Getenv("TEST_FREELIST_TYPE"); env == string(gneiss.FreelistMapType) {
-		freelistType = gneiss.FreelistMapType
-	}
-
-	o.FreelistType = freelistType
-
 	db, err := gneiss.Open(dbPath, 0600, o)
 	require.NoError(t, err)
 
@@ -774,29 +767,14 @@ func TestConcurrentRepeatableRead(t *testing.T) {
 	testCases := []struct {
 		name           string
 		noFreelistSync bool
-		freelistType   gneiss.FreelistType
 	}{
-		// [array] freelist
 		{
-			name:           "sync array freelist",
+			name:           "sync freelist",
 			noFreelistSync: false,
-			freelistType:   gneiss.FreelistArrayType,
 		},
 		{
-			name:           "not sync array freelist",
+			name:           "not sync freelist",
 			noFreelistSync: true,
-			freelistType:   gneiss.FreelistArrayType,
-		},
-		// [map] freelist
-		{
-			name:           "sync map freelist",
-			noFreelistSync: false,
-			freelistType:   gneiss.FreelistMapType,
-		},
-		{
-			name:           "not sync map freelist",
-			noFreelistSync: true,
-			freelistType:   gneiss.FreelistMapType,
 		},
 	}
 
@@ -812,7 +790,6 @@ func TestConcurrentRepeatableRead(t *testing.T) {
 				option = &gneiss.Options{
 					PageSize:       4096,
 					NoFreelistSync: tc.noFreelistSync,
-					FreelistType:   tc.freelistType,
 				}
 			)
 

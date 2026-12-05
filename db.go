@@ -24,19 +24,11 @@ import (
 // EWOULDBLOCK loop. Keep it shared so retry behavior stays uniform.
 const flockRetryTimeout = 50 * time.Millisecond
 
-// FreelistType is the type of the freelist backend
-type FreelistType string
-
-// TODO(ahrtr): eventually we should (step by step)
-//  1. default to `FreelistMapType`;
-//  2. remove the `FreelistArrayType`, do not export `FreelistMapType`
-//     and remove field `FreelistType' from both `DB` and `Options`;
-const (
-	// FreelistArrayType indicates backend freelist type is array
-	FreelistArrayType = FreelistType("array")
-	// FreelistMapType indicates backend freelist type is hashmap
-	FreelistMapType = FreelistType("hashmap")
-)
+// Freelist backends: hashmap is the only backend. The array backend and the
+// FreelistType/FreelistArrayType/FreelistMapType API were removed in
+// odd/tasks/gneiss-freelist-drop-array.md (TODO ahrtr step 2 done).
+// Rationale: array first-fit degraded on large fragmented DBs; hashmap best-fit
+// measured at parity-or-better, so the dual no longer paid for itself.
 
 // DB represents a collection of buckets persisted to a file on disk.
 // All data access is performed through transactions which can be obtained through the DB.
@@ -64,13 +56,6 @@ type DB struct {
 	// write performance under normal operation, but requires a full database
 	// re-sync during recovery.
 	NoFreelistSync bool
-
-	// FreelistType sets the backend freelist type. There are two options. Array which is simple but endures
-	// dramatic performance degradation if database is large and fragmentation in freelist is common.
-	// The alternative one is using hashmap, it is faster in almost all circumstances
-	// but it doesn't guarantee that it offers the smallest page id available. In normal case it is safe.
-	// The default type is array
-	FreelistType FreelistType
 
 	// When true, skips the truncate call when growing the database.
 	// Setting this to true is only safe on non-ext3/ext4 systems.
@@ -248,7 +233,6 @@ func Open(path string, mode os.FileMode, options *Options) (db *DB, err error) {
 	db.MmapFlags = options.MmapFlags
 	db.NoFreelistSync = options.NoFreelistSync
 	db.PreLoadFreelist = options.PreLoadFreelist
-	db.FreelistType = options.FreelistType
 	db.Mlock = options.Mlock
 	db.MaxSize = options.MaxSize
 
@@ -520,7 +504,7 @@ func (db *DB) getPageSizeFromSecondMeta() (int, bool, error) {
 // and panicking in the middle of a later commit.
 func (db *DB) loadFreelist() error {
 	db.freelistLoad.Do(func() {
-		db.freelist = newFreelist(db.FreelistType)
+		db.freelist = newFreelist()
 		if !db.hasSyncedFreelist() {
 			// Reconstruct free list by scanning the DB.
 			ids, err := db.freepages()
@@ -559,6 +543,10 @@ func (db *DB) validateFreelist() error {
 			return fmt.Errorf("freelist page id %d is at or above the high-water mark %d", id, highWaterMark)
 		}
 		if _, ok := seen[id]; ok {
+			// Defense-in-depth: unreachable via the public API on the span
+			// backend (init merges spans; Free panics on any free/pending
+			// overlap — see
+			// TestValidateFreelistDuplicateUnreachableByConstruction).
 			return fmt.Errorf("freelist contains duplicate page id %d", id)
 		}
 		seen[id] = struct{}{}
@@ -1989,11 +1977,11 @@ func (db *DB) freepages() (fids []common.Pgid, err error) {
 	return fids, nil
 }
 
-func newFreelist(freelistType FreelistType) fl.Interface {
-	if freelistType == FreelistMapType {
-		return fl.NewHashMapFreelist()
-	}
-	return fl.NewArrayFreelist()
+// newFreelist returns the single supported freelist backend (hashmap).
+// The array backend was removed (see odd/tasks/gneiss-freelist-drop-array.md);
+// FreelistType, FreelistArrayType and FreelistMapType no longer exist.
+func newFreelist() fl.Interface {
+	return fl.NewHashMapFreelist()
 }
 
 // Options represents the options that can be set when opening a database.
@@ -2013,13 +2001,6 @@ type Options struct {
 	// the db file. Note when opening db in write mode, bbolt will always
 	// load the free pages.
 	PreLoadFreelist bool
-
-	// FreelistType sets the backend freelist type. There are two options. Array which is simple but endures
-	// dramatic performance degradation if database is large and fragmentation in freelist is common.
-	// The alternative one is using hashmap, it is faster in almost all circumstances
-	// but it doesn't guarantee that it offers the smallest page id available. In normal case it is safe.
-	// The default type is array
-	FreelistType FreelistType
 
 	// Open database in read-only mode. Uses flock(..., LOCK_SH |LOCK_NB) to
 	// grab a shared lock (UNIX).
@@ -2083,17 +2064,16 @@ func (o *Options) String() string {
 		return "{}"
 	}
 
-	return fmt.Sprintf("{Timeout: %s, NoGrowSync: %t, NoFreelistSync: %t, PreLoadFreelist: %t, FreelistType: %s, ReadOnly: %t, MmapFlags: %x, InitialMmapSize: %d, PageSize: %d, MaxSize: %d, NoSync: %t, OpenFile: %p, Mlock: %t, MaxReleaseBatch: %d, Logger: %p, NoStatistics: %t}",
-		o.Timeout, o.NoGrowSync, o.NoFreelistSync, o.PreLoadFreelist, o.FreelistType, o.ReadOnly, o.MmapFlags, o.InitialMmapSize, o.PageSize, o.MaxSize, o.NoSync, o.OpenFile, o.Mlock, o.MaxReleaseBatch, o.Logger, o.NoStatistics)
+	return fmt.Sprintf("{Timeout: %s, NoGrowSync: %t, NoFreelistSync: %t, PreLoadFreelist: %t, ReadOnly: %t, MmapFlags: %x, InitialMmapSize: %d, PageSize: %d, MaxSize: %d, NoSync: %t, OpenFile: %p, Mlock: %t, MaxReleaseBatch: %d, Logger: %p, NoStatistics: %t}",
+		o.Timeout, o.NoGrowSync, o.NoFreelistSync, o.PreLoadFreelist, o.ReadOnly, o.MmapFlags, o.InitialMmapSize, o.PageSize, o.MaxSize, o.NoSync, o.OpenFile, o.Mlock, o.MaxReleaseBatch, o.Logger, o.NoStatistics)
 
 }
 
 // DefaultOptions represent the options used if nil options are passed into Open().
 // No timeout is used which will cause Bolt to wait indefinitely for a lock.
 var DefaultOptions = &Options{
-	Timeout:      0,
-	NoGrowSync:   false,
-	FreelistType: FreelistArrayType,
+	Timeout:    0,
+	NoGrowSync: false,
 }
 
 // Stats represents statistics about the database.

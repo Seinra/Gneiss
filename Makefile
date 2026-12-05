@@ -43,25 +43,14 @@ lint:
 
 .PHONY: test
 test:
-	@echo "hashmap freelist test"
-	BBOLT_VERIFY=all TEST_FREELIST_TYPE=hashmap go test -v ${TESTFLAGS} -timeout ${TESTFLAGS_TIMEOUT}
-	BBOLT_VERIFY=all TEST_FREELIST_TYPE=hashmap go test -v ${TESTFLAGS} ./internal/...
-	BBOLT_VERIFY=all TEST_FREELIST_TYPE=hashmap go test -v ${TESTFLAGS} ./cmd/gneiss/...
-
-	@echo "array freelist test"
-	BBOLT_VERIFY=all TEST_FREELIST_TYPE=array go test -v ${TESTFLAGS} -timeout ${TESTFLAGS_TIMEOUT}
-	BBOLT_VERIFY=all TEST_FREELIST_TYPE=array go test -v ${TESTFLAGS} ./internal/...
-	BBOLT_VERIFY=all TEST_FREELIST_TYPE=array go test -v ${TESTFLAGS} ./cmd/gneiss/...
+	BBOLT_VERIFY=all go test -v ${TESTFLAGS} -timeout ${TESTFLAGS_TIMEOUT}
+	BBOLT_VERIFY=all go test -v ${TESTFLAGS} ./internal/...
+	BBOLT_VERIFY=all go test -v ${TESTFLAGS} ./cmd/gneiss/...
 
 .PHONY: coverage
 coverage:
-	@echo "hashmap freelist test"
-	TEST_FREELIST_TYPE=hashmap go test -v -timeout ${TESTFLAGS_TIMEOUT} \
-		-coverprofile cover-freelist-hashmap.out -covermode atomic
-
-	@echo "array freelist test"
-	TEST_FREELIST_TYPE=array go test -v -timeout ${TESTFLAGS_TIMEOUT} \
-		-coverprofile cover-freelist-array.out -covermode atomic
+	go test -v -timeout ${TESTFLAGS_TIMEOUT} \
+		-coverprofile cover.out -covermode atomic
 
 BOLT_CMD=gneiss
 
@@ -82,11 +71,8 @@ gofail-disable:
 
 .PHONY: test-failpoint
 test-failpoint:
-	@echo "[failpoint] hashmap freelist test"
-	BBOLT_VERIFY=all TEST_FREELIST_TYPE=hashmap go test -v ${TESTFLAGS} -timeout 30m ./tests/failpoint
-
-	@echo "[failpoint] array freelist test"
-	BBOLT_VERIFY=all TEST_FREELIST_TYPE=array go test -v ${TESTFLAGS} -timeout 30m ./tests/failpoint
+	@echo "[failpoint] freelist test"
+	BBOLT_VERIFY=all go test -v ${TESTFLAGS} -timeout 30m ./tests/failpoint
 
 .PHONY: test-race
 # Full suite with the race detector explicitly enabled (opt-in upstream,
