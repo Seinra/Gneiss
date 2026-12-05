@@ -2,6 +2,7 @@ package gneiss
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -345,4 +346,18 @@ func TestRegisterSchemaUpgradeRejectsSelfLoop(t *testing.T) {
 	require.Panics(t, func() {
 		RegisterSchemaUpgrade("1.0.0", "1.0.0", func(tx *Tx) error { return nil })
 	})
+}
+
+func TestSchemaGateTransparentOnCorruptTree(t *testing.T) {
+	// Same corrupt-tree fixture as TestTxPageBoundsCheck: a branch element
+	// points above the high-water mark, so any bucket walk panics. The gate
+	// must not invent an Open-time failure for it — corruption stays on the
+	// pre-existing traversal paths (Check, surgery).
+	data, err := os.ReadFile(filepath.Join("testdata", "issue1318", "bbolt_db.go_1055.db"))
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "db")
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	db, err := Open(path, 0o600, &Options{PreLoadFreelist: true})
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
 }

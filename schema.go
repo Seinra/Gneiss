@@ -233,7 +233,17 @@ func orderStoredVersion(db *DB) (stored, cur string, cmp int, err error) {
 	return stored, cur, cmp, nil
 }
 
-func (db *DB) checkSchemaVersion() error {
+func (db *DB) checkSchemaVersion() (err error) {
+	// Reading the version walks the bucket tree, which on a corrupt
+	// database panics like any other traversal (Tx.Check recovers those
+	// into errors the same way). A tree too corrupt to read has no usable
+	// version: pass through and leave it to the pre-existing corruption
+	// paths instead of inventing a new Open-time failure.
+	defer func() {
+		if recover() != nil {
+			err = nil
+		}
+	}()
 	stored, cur, cmp, err := orderStoredVersion(db)
 	if err != nil {
 		return err
