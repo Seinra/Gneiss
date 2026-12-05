@@ -377,6 +377,16 @@ func Open(path string, mode os.FileMode, options *Options) (db *DB, err error) {
 		}
 	}
 
+	// Schema gate (S2): fail closed on unknown, newer, or older-than-current
+	// schema versions. Upgrade opens past this gate internally.
+	if !options.skipSchemaCheck {
+		if err = db.checkSchemaVersion(); err != nil {
+			_ = db.close()
+			lg.Errorf("schema version check failed for db file (%s): %v", path, err)
+			return nil, err
+		}
+	}
+
 	if db.readOnly {
 		return db, nil
 	}
@@ -2057,6 +2067,10 @@ type Options struct {
 	// return empty structure in this case. This can be beneficial for
 	// performance under high-concurrency read-only transactions.
 	NoStatistics bool
+
+	// skipSchemaCheck bypasses the schema version gate in Open. It is
+	// unexported: only Upgrade sets it on its internal open.
+	skipSchemaCheck bool
 }
 
 func (o *Options) String() string {

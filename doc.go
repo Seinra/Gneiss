@@ -36,5 +36,12 @@ will cause Go to panic.
 Keys and values retrieved from the database are only valid for the life of
 the transaction. When used outside the transaction, these byte slices can
 point to different data or can point to invalid memory which will cause a panic.
+
+# Schema versions
+
+Gneiss databases carry a schema version in the _meta bucket (see
+SchemaVersion, Upgrade, RegisterSchemaUpgrade). Open fails closed on
+unknown versions; upgrades are explicit and resumable. Downgrades are not
+supported: restore the file from backup to go back to an older schema.
 */
 package gneiss
