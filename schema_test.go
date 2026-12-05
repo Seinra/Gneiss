@@ -199,6 +199,9 @@ func TestParseSemverPins(t *testing.T) {
 		{"-1.0.0", semver{}, true},
 		{" 1.0.0", semver{}, true},
 		{"+1.0.0", semver{}, true},
+		{"01.0.0", semver{}, true},
+		{"-0.0.0", semver{}, true},
+		{"", semver{}, true},
 	} {
 		t.Run(tc.in, func(t *testing.T) {
 			got, err := parseSemver(tc.in)
@@ -256,17 +259,17 @@ func TestUpgradeNilOptionsDoesNotMutateDefault(t *testing.T) {
 	require.Nil(t, db2)
 }
 
-func TestSchemaGateKillCheck(t *testing.T) {
+func TestSchemaGateBypassOpensStaleDB(t *testing.T) {
 	db := openSchemaTestDB(t)
 	path := db.Path()
 	require.NoError(t, db.Close())
 	resetSchemaRegistryForTest(t)
 	RegisterSchemaUpgrade("0.0.0", "1.0.0", func(tx *Tx) error { return nil })
-	// Gate bypassed: the stale file opens (GREEN without gate).
+	// Gate bypassed: the stale file opens past the check.
 	bypassed, err := Open(path, 0o600, &Options{skipSchemaCheck: true})
 	require.NoError(t, err)
 	require.NoError(t, bypassed.Close())
-	// Gate armed: the same file is refused (pins live only with the gate).
+	// Gate armed: the same file is refused.
 	_, err = Open(path, 0o600, nil)
 	require.ErrorIs(t, err, ErrSchemaUpgradeRequired)
 }
@@ -320,4 +323,26 @@ func TestUpgradeRefusesNewer(t *testing.T) {
 	v, err := SchemaVersion(bypassed)
 	require.NoError(t, err)
 	require.Equal(t, "9.9.9", v)
+}
+
+func TestUpgradeCycleFailsClosed(t *testing.T) {
+	db := openSchemaTestDB(t)
+	path := db.Path()
+	require.NoError(t, db.Close())
+	resetSchemaRegistryForTest(t)
+	// Loop below the current version: 0->1->0 with 2.0.0 reachable only
+	// from a version the loop never produces. Without the visited guard
+	// this would repeat write transactions forever.
+	RegisterSchemaUpgrade("0.0.0", "1.0.0", func(tx *Tx) error { return nil })
+	RegisterSchemaUpgrade("1.0.0", "0.0.0", func(tx *Tx) error { return nil })
+	RegisterSchemaUpgrade("5.0.0", "2.0.0", func(tx *Tx) error { return nil })
+	err := Upgrade(path, 0o600, nil)
+	require.ErrorIs(t, err, ErrSchemaUpgradeRequired)
+}
+
+func TestRegisterSchemaUpgradeRejectsSelfLoop(t *testing.T) {
+	resetSchemaRegistryForTest(t)
+	require.Panics(t, func() {
+		RegisterSchemaUpgrade("1.0.0", "1.0.0", func(tx *Tx) error { return nil })
+	})
 }

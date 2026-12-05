@@ -71,6 +71,12 @@ func RegisterSchemaUpgrade(from, to string, upgradeFn func(*Tx) error) {
 	if upgradeFn == nil {
 		panic("gneiss: RegisterSchemaUpgrade: nil upgrade func")
 	}
+	// A self-loop would repeat the same transaction forever: the Upgrade
+	// visited-guard would catch it, but rejecting it here fails faster
+	// and names the mistake.
+	if from == to {
+		panic(fmt.Sprintf("gneiss: RegisterSchemaUpgrade: no-op step %s to itself would loop forever", from))
+	}
 	schemaRegistry.Lock()
 	defer schemaRegistry.Unlock()
 	schemaRegistry.steps = append(schemaRegistry.steps, schemaUpgrade{from: from, to: to, upgradeFn: upgradeFn})
@@ -117,8 +123,20 @@ func parseSemver(v string) (semver, error) {
 	}
 	nums := make([]int, 3)
 	for i, p := range parts {
-		// Atoi accepts a leading '+'; versions must be bare digits.
-		if strings.HasPrefix(p, "+") {
+		// Bare canonical digits only: Atoi accepts a leading '+', and
+		// "01"/"-0" spellings would compare equal numerically while
+		// missing their registered path under string lookup. Reject all
+		// non-canonical spellings so stored versions always match
+		// registered steps exactly.
+		if p == "" {
+			return s, fmt.Errorf("%w: %q", ErrSchemaMalformed, v)
+		}
+		for _, r := range p {
+			if r < '0' || r > '9' {
+				return s, fmt.Errorf("%w: %q", ErrSchemaMalformed, v)
+			}
+		}
+		if len(p) > 1 && p[0] == '0' {
 			return s, fmt.Errorf("%w: %q", ErrSchemaMalformed, v)
 		}
 		n, err := strconv.Atoi(p)
@@ -199,13 +217,24 @@ func setSchemaVersion(tx *Tx, v string) error {
 
 // checkSchemaVersion implements the Open gate: unknown (malformed), newer,
 // or older-than-current stored versions fail instead of opening.
-func (db *DB) checkSchemaVersion() error {
-	stored, err := SchemaVersion(db)
+// orderStoredVersion loads the stored schema version and orders it against
+// the current one. checkSchemaVersion and Upgrade share it so the gate
+// semantics live in exactly one place.
+func orderStoredVersion(db *DB) (stored, cur string, cmp int, err error) {
+	stored, err = SchemaVersion(db)
 	if err != nil {
-		return err
+		return "", "", 0, err
 	}
-	cur := currentSchemaVersion()
-	cmp, err := compareSemver(stored, cur)
+	cur = currentSchemaVersion()
+	cmp, err = compareSemver(stored, cur)
+	if err != nil {
+		return "", "", 0, err
+	}
+	return stored, cur, cmp, nil
+}
+
+func (db *DB) checkSchemaVersion() error {
+	stored, cur, cmp, err := orderStoredVersion(db)
 	if err != nil {
 		return err
 	}
@@ -229,13 +258,12 @@ func (db *DB) checkSchemaVersion() error {
 // mostly useful when the registry grew after open; the closed-file path is
 // the package-level Upgrade func.
 func (db *DB) Upgrade() error {
+	// visited guards against upgrade cycles: without it, steps that loop
+	// back (a->b, b->a below the current version) would repeat the same
+	// write transactions forever instead of failing.
+	seen := make(map[string]struct{})
 	for {
-		stored, err := SchemaVersion(db)
-		if err != nil {
-			return err
-		}
-		cur := currentSchemaVersion()
-		cmp, err := compareSemver(stored, cur)
+		stored, cur, cmp, err := orderStoredVersion(db)
 		if err != nil {
 			return err
 		}
@@ -245,6 +273,10 @@ func (db *DB) Upgrade() error {
 		if cmp == 0 {
 			return nil
 		}
+		if _, dup := seen[stored]; dup {
+			return fmt.Errorf("%w: upgrade cycle at %s (no path to %s)", ErrSchemaUpgradeRequired, stored, cur)
+		}
+		seen[stored] = struct{}{}
 		step, ok := findSchemaUpgrade(stored)
 		if !ok {
 			return fmt.Errorf("%w: no upgrade path from %s to %s", ErrSchemaUpgradeRequired, stored, cur)

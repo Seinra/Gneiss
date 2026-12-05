@@ -377,8 +377,9 @@ func Open(path string, mode os.FileMode, options *Options) (db *DB, err error) {
 		}
 	}
 
-	// Schema gate (S2): fail closed on unknown, newer, or older-than-current
-	// schema versions. Upgrade opens past this gate internally.
+	// Schema gate: fail closed on unknown, newer, or older-than-current
+	// schema versions (see SchemaVersion in schema.go). Upgrade opens past
+	// this gate internally.
 	if !options.skipSchemaCheck {
 		if err = db.checkSchemaVersion(); err != nil {
 			_ = db.close()
