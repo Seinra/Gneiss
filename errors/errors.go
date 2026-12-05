@@ -96,3 +96,14 @@ var (
 // value is left intact; the caller decides (merge, retry, rekey). It is
 // retryable and propagates through Batch to the caller (see cas.go).
 var ErrCASConflict = errors.New("cas conflict: current value does not match expected")
+
+// ErrSeqConflict is returned when an append-only log write (see append.go)
+// loses its sequence to a concurrent writer. Every sequence conflict is
+// also a CAS conflict: match with either ErrSeqConflict or ErrCASConflict.
+var ErrSeqConflict = errors.New("seq conflict: log sequence already claimed by a concurrent append")
+
+// ErrCorrupt is returned when append-only log data (see append.go) fails
+// closed: truncated records, missing or orphaned sequences, foreign keys
+// in a log bucket, or a malformed counter. WAL and pagecodec keep their
+// own corruption sentinels; this one covers the log chain only.
+var ErrCorrupt = errors.New("corrupt data: truncated, orphaned, or unlinked log record")
