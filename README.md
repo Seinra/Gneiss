@@ -655,7 +655,64 @@ Or you can open your browser to `http://localhost/backup` and it will download
 automatically.
 
 If you want to backup to another file you can use the `Tx.CopyFile()` helper
-function.
+function. A reader transaction is maintained during the copy, so it is safe to
+keep using the database while a copy is in progress.
+
+#### Hot full backup
+
+You get a consistent point-in-time copy without stopping writers:
+
+1. Open a read transaction with `db.View`.
+2. Inside it, call `tx.WriteTo(w)` (any writer, e.g. an HTTP response) or
+   `tx.CopyFile(path, mode)` (a file destination).
+3. Alternatively, run `compact -o <dst> <src>`: it walks the source under a
+   single read transaction and verifies the copy before reporting sizes.
+   Verification is mandatory and always on — there is no `--verify` flag.
+
+- [ ] The copy ran inside a read transaction, so writers were never blocked.
+- [ ] With `compact`, the `old -> new bytes (gain=...)` line printed, which only happens after verification passes.
+
+#### Manual incremental backup
+
+Gneiss does not ship automatic incremental backup; you assemble it from these
+primitives:
+
+1. Take a baseline with `db.View` + `tx.CopyFile(baseline, mode)`.
+2. Retain the WAL sidecar (`<db>.wal`): do NOT call `CheckpointWAL` until the
+   delta is safely copied — checkpointing discards the prefix you need.
+3. Copy the WAL delta alongside the baseline.
+4. On restore, replay with `wal.ReadCommitted` + `wal.ApplyCommitted`, or
+   reopen the database with the baseline and its WAL present so replay happens
+   on open.
+
+- [ ] Baseline and WAL delta cover the same point in time.
+- [ ] No `CheckpointWAL` ran between the baseline and the delta copy.
+- [ ] Restore replays committed records instead of concatenating raw files.
+
+#### WAL checkpoint discipline
+
+The WAL sidecar accepts at most 1 GiB of untrusted bytes
+(`internal/wal/wal.go`); `Truncate` keeps files far below that. The library
+never checkpoints on its own — poll `NeedsCheckpoint` with a caller-chosen
+threshold (production guidance: 256 MiB) and call `CheckpointWAL` when your
+schedule allows. Call it with no active write transaction.
+
+- [ ] You poll `NeedsCheckpoint(threshold)` on your own schedule.
+- [ ] `CheckpointWAL` runs with no active write transaction (it fails closed otherwise).
+- [ ] `CheckpointWAL` never races vacuum: serialize the two by contract — a checkpoint racing vacuum fails closed while the vacuum probe transaction is installed.
+
+#### Mmap and sync policy
+
+| Option | Default | Effect |
+|--------|---------|--------|
+| `MaxSize` | `0` (no limit) | Refuses growth past this data-file size with an error instead of growing. |
+| `NoSync` | `false` | Skips every fsync, including the WAL sidecar fsync. Unsafe: use only when you can replay or rebuild after a crash. |
+| `InitialMmapSize` | `0` | Floor for the initial mapping. Read transactions stop blocking the writer once it is large enough to hold the mapping. |
+
+Windows rule: on Windows the file is truncated to the mapping size at open
+(`bolt_windows.go`), so opening with `InitialMmapSize` resizes the file
+immediately (aligned to the page size). On other platforms the file grows
+dynamically with written data regardless of `InitialMmapSize`.
 
 
 ### Statistics
