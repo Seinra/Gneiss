@@ -107,3 +107,41 @@ var ErrSeqConflict = errors.New("seq conflict: log sequence already claimed by a
 // in a log bucket, or a malformed counter. WAL and pagecodec keep their
 // own corruption sentinels; this one covers the log chain only.
 var ErrCorrupt = errors.New("corrupt data: truncated, orphaned, or unlinked log record")
+
+// TTL expiry sentinels (see ttl.go). The ttl-* namespace is shared: T3
+// reuses it for secondary-index sentinels.
+var (
+	// ErrTTLCorrupt is returned when a TTL sidecar entry fails closed:
+	// a malformed at-entry (length != 8) or an at/byexp deadline
+	// disagreement. The batch commits zero deletes.
+	ErrTTLCorrupt = errors.New("ttl-corrupt: malformed expiry entry")
+
+	// ErrTTLRefused is returned when SweepTTL is called on an append-log
+	// bucket (see append.go): deleting log records would break
+	// VerifyAppendChain, so the sweep is refused with nothing deleted.
+	ErrTTLRefused = errors.New("ttl-refused: sweep on append-log bucket")
+
+	// ErrTTLKeyNotFound is returned when SetExpiry/ClearExpiry targets a
+	// key with no data record in an existing bucket.
+	ErrTTLKeyNotFound = errors.New("ttl-missing: key not found")
+)
+
+// Secondary-index sentinels (see index.go). The idx-* namespace parallels
+// ttl-* above; appended sequentially so no existing message collides.
+var (
+	// ErrIdxCorrupt is returned when a secondary-index bykey entry fails
+	// closed: a malformed uvarint-framed value list. The batch commits
+	// zero writes.
+	ErrIdxCorrupt = errors.New("idx-corrupt: malformed index entry")
+
+	// ErrIdxNoExtractor is returned when PutIndexed/ReindexIndex targets a
+	// bucket whose index has no registered extractor (see RegisterExtract).
+	// Nothing is written.
+	ErrIdxNoExtractor = errors.New("idx-no-extractor: no extractor registered for index")
+
+	// ErrIdxNeedsReindex is returned when CreateIndex names an existing
+	// index with a different source bucket or version key: the stored
+	// index was built by another pipeline and must be reindexed, not
+	// silently reused.
+	ErrIdxNeedsReindex = errors.New("idx-needs-reindex: index version mismatch: reindex required")
+)
