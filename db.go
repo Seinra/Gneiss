@@ -724,12 +724,25 @@ func (db *DB) growForReplay(pending []wal.Committed) error {
 // safe point (see beginRWTx). It is explicit and runs outside the hot
 // commit path.
 //
-// Concurrency (R3-003): concurrent CheckpointWAL is supported. The snapshot
-// (active-writer check plus SafeUpTo mark) is taken briefly under metalock;
-// Truncate runs after the lock is released and takes the leaf writer.mutex
-// itself. Allowed lock order is metalock -> writer.mutex (leaf); this method
-// never takes rwlock, so it cannot deadlock against beginRWTx
-// (rwlock -> metalock).
+// Concurrency (R3-001): the active-writer check and the truncate run in a
+// single metalock critical section with no window between them. An earlier
+// snapshot-then-release let a racing access begin in the gap and run
+// concurrently with the truncate, breaking the documented fail-closed
+// guarantee. Now a racing writer either fails this call closed (already
+// active at entry) or waits on metalock until the truncate finishes; it
+// can never be installed underneath it. The same exclusion serializes
+// racing readers, which take only metalock. Concurrent CheckpointWAL
+// calls on one idle handle are still supported: they serialize on
+// metalock (and then on the leaf writer mutex) and every one succeeds.
+// This method never takes rwlock, so it cannot deadlock against
+// beginRWTx (rwlock -> metalock).
+//
+// I/O under the held lock is a documented design call, not the default:
+// the whole point of this exclusion is holding metalock across the file
+// rewrite, so a racing writer or reader waits instead of overlapping it.
+// The hold covers one explicit opt-in call only; commits, beginRWTx and
+// BulkPut never take this path, so the hot path and its lock behavior
+// are unchanged.
 //
 // Snapshot (C1) stays caller-owned: take it with Tx.CopyFile under a read
 // transaction, which never blocks writers; this method only discards
@@ -744,12 +757,11 @@ func (db *DB) CheckpointWAL() error {
 		return nil
 	}
 	db.metalock.Lock()
+	defer db.metalock.Unlock()
 	if db.rwtx != nil {
-		db.metalock.Unlock()
 		return fmt.Errorf("wal checkpoint: active write transaction")
 	}
 	safeUpTo := db.wal.SafeUpTo()
-	db.metalock.Unlock()
 	// DB.NoSync is mutable after Open; keep the explicit truncate sync
 	// consistent with the current flag (hot-path commits refresh it in
 	// Tx.writeMeta before every WAL Commit).
@@ -776,9 +788,12 @@ func (db *DB) CheckpointWAL() error {
 // It reports whether it checkpointed: true means CheckpointWAL ran
 // successfully, false means the threshold was not reached (or there was no
 // WAL to checkpoint). Any Size/NeedsCheckpoint/Truncate error is returned
-// with false. Concurrent CheckpointIfNeeded on one idle handle is supported
-// exactly like concurrent CheckpointWAL (snapshot under metalock, truncate
-// on the leaf writer mutex, never the writer lock). Durability is unchanged:
+// with false. Concurrent CheckpointIfNeeded on one idle handle is
+// supported through CheckpointWAL: racing calls serialize on the
+// checkpoint exclusion and every one succeeds. A writer beginning between
+// the threshold check and the delegated CheckpointWAL either fails that
+// call closed or waits on the exclusion; it never runs concurrently with
+// the truncate. Durability is unchanged:
 // NoSync still governs both files (T4 owns any NoSync change, not this path).
 func (db *DB) CheckpointIfNeeded(threshold uint64) (bool, error) {
 	if db.wal == nil {
