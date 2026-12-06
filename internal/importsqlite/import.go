@@ -3,6 +3,7 @@ package importsqlite
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -25,6 +26,22 @@ const DefaultSpotN = 64
 // _cfg, so a changed indexed column fails closed with
 // ErrIdxNeedsReindex instead of silently reindexing under new rules.
 const indexVersionPrefix = "importsqlite/col="
+
+var (
+	// ErrUnknownIndexColumn fails closed on undeclared index columns (R3).
+	ErrUnknownIndexColumn = errors.New("importsqlite: unknown index column")
+	// ErrUnknownFTSColumn fails closed on undeclared FTS columns (R3).
+	ErrUnknownFTSColumn = errors.New("importsqlite: unknown fts column")
+)
+
+func hasTableColumn(tb *Table, name string) bool {
+	for _, c := range tb.Columns {
+		if strings.EqualFold(c, name) {
+			return true
+		}
+	}
+	return false
+}
 
 // ImportOptions configures one import run (D6: --dialect/--map/
 // --tx-max-size/--no-sync/--progress-interval live in the CLI; the
@@ -283,6 +300,9 @@ func Load(db *gneiss.DB, opts ImportOptions) (*LoadReport, error) {
 		tm := mf.ForTable(tb.Name)
 		rep.Tables = append(rep.Tables, LoadedTable{Table: tb.Name, Bucket: tm.Bucket, Map: tm})
 		for _, ix := range tm.Indexes {
+			if !hasTableColumn(tb, ix.Column) {
+				return nil, fmt.Errorf("importsqlite: table %q: index %q: unknown column %q: %w", tb.Name, ix.Name, ix.Column, ErrUnknownIndexColumn)
+			}
 			if prev, dup := seenIndex[ix.Name]; dup {
 				return nil, fmt.Errorf("importsqlite: tables %q and %q share index %q", prev, tb.Name, ix.Name)
 			}
@@ -290,6 +310,11 @@ func Load(db *gneiss.DB, opts ImportOptions) (*LoadReport, error) {
 			rep.IndexNames = append(rep.IndexNames, ix.Name)
 		}
 		for _, f := range tm.FTS {
+			for _, col := range f.Columns {
+				if !hasTableColumn(tb, col) {
+					return nil, fmt.Errorf("importsqlite: table %q: fts %q: unknown column %q: %w", tb.Name, f.Name, col, ErrUnknownFTSColumn)
+				}
+			}
 			rep.FTSNames = append(rep.FTSNames, f.Name)
 		}
 		if tm.TTLColumn != "" || tm.TTLSecs > 0 {

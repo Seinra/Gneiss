@@ -119,3 +119,11 @@ func TestImportSqliteCommandSqlriteNeedsSchema(t *testing.T) {
 	_, err := runImportSqlite(t, "-o", dst, "--dialect", "sqlrite-csv", "--table", "t", data)
 	require.ErrorContains(t, err, "--schema")
 }
+
+func TestImportSqliteCommandSchemaRejectedOnSQL(t *testing.T) {
+	dump := writeImportFile(t, "mini.dump", importSqliteMiniDump)
+	schema := writeImportFile(t, "s.sql", "CREATE TABLE \"users\" (\"id\" INTEGER PRIMARY KEY);\n")
+	dst := filepath.Join(t.TempDir(), "dst.db")
+	_, err := runImportSqlite(t, "-o", dst, "--schema", schema, dump)
+	require.ErrorIs(t, err, command.ErrImportSqliteSchemaNotApplicable)
+}

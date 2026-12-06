@@ -2,6 +2,7 @@ package importsqlite_test
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -193,6 +194,15 @@ func TestTTLForRow(t *testing.T) {
 	bad := importsqlite.Row{Columns: []string{"ttl"}, Values: []importsqlite.Value{textVal("soon")}}
 	if _, _, err := importsqlite.TTLForRow(tm, bad); err == nil {
 		t.Fatal("text ttl: want error, got nil")
+	}
+}
+
+func TestTTLForRowMissingColumnFailsClosed(t *testing.T) {
+	tm := importsqlite.TableMap{Bucket: "s", TTLColumn: "ttl_typo"}
+	r := importsqlite.Row{Columns: []string{"ttl"}, Values: []importsqlite.Value{intVal(30)}}
+	_, _, err := importsqlite.TTLForRow(tm, r)
+	if !errors.Is(err, importsqlite.ErrUnknownTTLColumn) {
+		t.Fatalf("typo'd ttl_column: want ErrUnknownTTLColumn, got %v", err)
 	}
 }
 

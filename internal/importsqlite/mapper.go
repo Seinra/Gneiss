@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -246,12 +247,19 @@ func EncodeValue(r Row) ([]byte, error) {
 	return b.Bytes(), nil
 }
 
+// ErrUnknownTTLColumn fails closed on a typo'd ttl_column (R3).
+var ErrUnknownTTLColumn = errors.New("importsqlite: unknown ttl column")
+
 // TTLForRow resolves the row TTL: the TTL column (INTEGER seconds)
 // wins when present and non-null; otherwise the fixed per-table
 // ttl_secs; otherwise no TTL. Non-integer TTL values fail closed.
 func TTLForRow(tm TableMap, r Row) (time.Duration, bool, error) {
 	if tm.TTLColumn != "" {
-		if v, ok := findColumn(r, tm.TTLColumn); ok && v.K != KindNull {
+		v, ok := findColumn(r, tm.TTLColumn)
+		if !ok {
+			return 0, false, fmt.Errorf("importsqlite: ttl column %q not in row: %w", tm.TTLColumn, ErrUnknownTTLColumn)
+		}
+		if v.K != KindNull {
 			if !v.IsInt {
 				return 0, false, fmt.Errorf("importsqlite: ttl column %q must be INTEGER seconds, got %s", tm.TTLColumn, v.String())
 			}

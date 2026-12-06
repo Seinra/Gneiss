@@ -17,6 +17,10 @@ import (
 // would clobber its own source.
 var ErrImportSqliteSourceIsDestination = errors.New("import-sqlite: source and destination are the same file")
 
+// ErrImportSqliteSchemaNotApplicable fails closed when --schema is passed
+// on SQL dialects (R3): the DDL sidecar is sqlrite-legs only.
+var ErrImportSqliteSchemaNotApplicable = errors.New("import-sqlite: --schema only applies to sqlrite dialects")
+
 type importSqliteOptions struct {
 	dstPath          string
 	dialect          string
@@ -112,6 +116,8 @@ func (o *importSqliteOptions) Validate(srcPath string) (err error) {
 		if o.table == "" {
 			return fmt.Errorf("import-sqlite: dialect %q needs --table (single data table)", d)
 		}
+	} else if o.schemaPath != "" {
+		return fmt.Errorf("import-sqlite: dialect %q ignores --schema (sqlrite-legs only): %w", d, ErrImportSqliteSchemaNotApplicable)
 	}
 	return nil
 }
