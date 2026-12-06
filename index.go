@@ -559,3 +559,156 @@ func (tx *Tx) ReindexIndex(name []byte) error {
 	}
 	return nil
 }
+
+// idxEqualValueSets reports whether two normalized value lists match
+// exactly (same length, same order; extractor output is normalized before
+// comparison).
+func idxEqualValueSets(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// idxValueContains reports whether vals holds v. Value lists are short;
+// a linear scan keeps the verifier dependency-free.
+func idxValueContains(vals []string, v string) bool {
+	for _, s := range vals {
+		if s == v {
+			return true
+		}
+	}
+	return false
+}
+
+// VerifyIndex checks the entry/bykey/data consistency of index name
+// without writing anything, for tests and health-checks (precedent
+// VerifyAppendChain). It reports the first mismatch as a WrapE2
+// "idx-verify" error naming the index and the offending key (sentinel
+// ErrTxClosed / ErrBucketNotFound / ErrIdxNoExtractor / ErrIdxCorrupt),
+// and nil when the index is clean:
+//
+//   - every data key carries a bykey row exactly when its extractor output
+//     is non-empty, and the stored values equal the normalized extractor
+//     output (no bykey/data skew, e.g. after a bare Put);
+//   - every bykey row decodes and names an existing data key;
+//   - every entry row decodes, names an existing data key, and its value
+//     is backed by that key's bykey row (no orphan entries), and every
+//     bykey value has its entry row.
+//
+// Missing indexes fail closed with ErrBucketNotFound; a missing extractor
+// fails closed with ErrIdxNoExtractor (without it the bykey rows cannot be
+// checked); an extractor error for a stored record is reported wrapped
+// with that record's key. Works in a read or write tx; the DB wrapper
+// opens its own View (never nests inside another Update/View).
+func (tx *Tx) VerifyIndex(name []byte) error {
+	const op = "idx-verify"
+	if tx.db == nil {
+		return WrapE2(op, name, nil, berrors.ErrTxClosed)
+	}
+	entry, bykey, cfg, err := idxOpenBuckets(tx, name)
+	if err != nil {
+		return WrapE2(op, name, nil, err)
+	}
+	src := cfg.Get(idxCfgBucketKey)
+	if len(src) == 0 {
+		return WrapE2(op, name, nil, berrors.ErrIdxCorrupt)
+	}
+	bkt := tx.Bucket(src)
+	if bkt == nil {
+		return WrapE2(op, name, nil, berrors.ErrBucketNotFound)
+	}
+	fn, ok := idxLookupExtractor(name)
+	if !ok {
+		return WrapE2(op, name, nil, berrors.ErrIdxNoExtractor)
+	}
+	if err := bkt.ForEach(func(k, v []byte) error {
+		vals, err := fn(k, v)
+		if err != nil {
+			return WrapE2(op, name, cloneBytes(k), err)
+		}
+		want := idxNormalizeValues(vals)
+		raw := bykey.Get(k)
+		if len(want) == 0 {
+			if raw != nil {
+				return WrapE2(op, name, cloneBytes(k), berrors.ErrIdxCorrupt)
+			}
+			return nil
+		}
+		if raw == nil {
+			return WrapE2(op, name, cloneBytes(k), berrors.ErrIdxCorrupt)
+		}
+		got, err := idxDecodeValues(raw)
+		if err != nil {
+			return WrapE2(op, name, cloneBytes(k), err)
+		}
+		if !idxEqualValueSets(got, want) {
+			return WrapE2(op, name, cloneBytes(k), berrors.ErrIdxCorrupt)
+		}
+		for _, val := range want {
+			if entry.Get(idxEntryKey([]byte(val), k)) == nil {
+				return WrapE2(op, name, cloneBytes(k), berrors.ErrIdxCorrupt)
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := bykey.ForEach(func(k, raw []byte) error {
+		if _, err := idxDecodeValues(raw); err != nil {
+			return WrapE2(op, name, cloneBytes(k), err)
+		}
+		if bkt.Get(k) == nil {
+			return WrapE2(op, name, cloneBytes(k), berrors.ErrIdxCorrupt)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := entry.ForEach(func(k, _ []byte) error {
+		n, m := binary.Uvarint(k)
+		if m <= 0 {
+			return WrapE2(op, name, cloneBytes(k), berrors.ErrIdxCorrupt)
+		}
+		tail := k[m:]
+		if uint64(len(tail)) <= n {
+			return WrapE2(op, name, cloneBytes(k), berrors.ErrIdxCorrupt)
+		}
+		val := string(tail[:n])
+		rest := tail[n:]
+		if len(rest) < 2 || rest[0] != idxSep {
+			return WrapE2(op, name, cloneBytes(k), berrors.ErrIdxCorrupt)
+		}
+		dk := cloneBytes(rest[1:])
+		if bkt.Get(dk) == nil {
+			return WrapE2(op, name, dk, berrors.ErrIdxCorrupt)
+		}
+		raw := bykey.Get(dk)
+		if raw == nil {
+			return WrapE2(op, name, dk, berrors.ErrIdxCorrupt)
+		}
+		vals, err := idxDecodeValues(raw)
+		if err != nil {
+			return WrapE2(op, name, dk, err)
+		}
+		if !idxValueContains(vals, val) {
+			return WrapE2(op, name, dk, berrors.ErrIdxCorrupt)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return nil
+}
+
+// VerifyIndex opens its own View: read-only entry/bykey/data check.
+func (db *DB) VerifyIndex(name []byte) error {
+	return db.View(func(tx *Tx) error {
+		return tx.VerifyIndex(name)
+	})
+}
