@@ -531,3 +531,89 @@ func (db *DB) SweepTTL(bucket []byte, limit int, now time.Time) (int, []byte, er
 	}
 	return swept, next, nil
 }
+
+// VerifyTTL checks the expiry triple-consistency of bucket without writing
+// anything, for tests and health-checks (precedent VerifyAppendChain).
+// It reports the first mismatch as a WrapE2 "ttl-verify" error naming the
+// bucket and the offending key (sentinel ErrTxClosed / ErrBucketNotFound /
+// ErrTTLCorrupt), and nil when the bucket is clean:
+//
+//   - every at-entry decodes (8-byte deadline), names an existing data key,
+//     and has its matching byexp row (deadline || 0x00 || key);
+//   - every byexp row splits, has a matching at-entry with the same
+//     deadline, and names an existing data key (no orphan sidecars for
+//     missing data keys, e.g. after a bare Delete);
+//
+// A bucket without sidecars (plain keys only) verifies clean. Corrupt or
+// orphaned sidecars fail closed; the next SweepTTL converges bare-Delete
+// orphans. Works in a read or write tx; the DB wrapper opens its own
+// View (never nests inside another Update/View).
+func (tx *Tx) VerifyTTL(bucket []byte) error {
+	const op = "ttl-verify"
+	if tx.db == nil {
+		return WrapE2(op, bucket, nil, berrors.ErrTxClosed)
+	}
+	bkt := tx.Bucket(bucket)
+	if bkt == nil {
+		return WrapE2(op, bucket, nil, berrors.ErrBucketNotFound)
+	}
+	at := tx.Bucket(ttlAtName(bucket))
+	byexp := tx.Bucket(ttlByExpName(bucket))
+	if at == nil && byexp == nil {
+		return nil
+	}
+	if at != nil {
+		if err := at.ForEach(func(k, v []byte) error {
+			dl, err := ttlDecodeDeadline(v)
+			if err != nil {
+				return WrapE2(op, bucket, cloneBytes(k), err)
+			}
+			if bkt.Get(k) == nil {
+				return WrapE2(op, bucket, cloneBytes(k), berrors.ErrTTLCorrupt)
+			}
+			if byexp == nil || byexp.Get(ttlByExpKey(dl, k)) == nil {
+				return WrapE2(op, bucket, cloneBytes(k), berrors.ErrTTLCorrupt)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	if byexp != nil {
+		if err := byexp.ForEach(func(k, _ []byte) error {
+			dl, userKey, err := ttlSplitByExpKey(k)
+			if err != nil {
+				return WrapE2(op, bucket, cloneBytes(k), err)
+			}
+			key := cloneBytes(userKey)
+			var raw []byte
+			if at != nil {
+				raw = at.Get(userKey)
+			}
+			if raw == nil {
+				return WrapE2(op, bucket, key, berrors.ErrTTLCorrupt)
+			}
+			stored, err := ttlDecodeDeadline(raw)
+			if err != nil {
+				return WrapE2(op, bucket, key, err)
+			}
+			if !stored.Equal(dl) {
+				return WrapE2(op, bucket, key, berrors.ErrTTLCorrupt)
+			}
+			if bkt.Get(userKey) == nil {
+				return WrapE2(op, bucket, key, berrors.ErrTTLCorrupt)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// VerifyTTL opens its own View: read-only triple-consistency check.
+func (db *DB) VerifyTTL(bucket []byte) error {
+	return db.View(func(tx *Tx) error {
+		return tx.VerifyTTL(bucket)
+	})
+}

@@ -673,3 +673,178 @@ func TestTTL_R2_ClearExpiryRejections(t *testing.T) {
 		return nil
 	}))
 }
+
+// T2 verifiers (S2): VerifyTTL read-only triple-consistency (D2 layout +
+// D6 R2/R3). Table-driven + TempDir; no t.Parallel (TTLNow is global).
+// Every rejection asserts the tree is unchanged (read-only proof).
+func TestVerifyTTL_Healthy(t *testing.T) {
+	base := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+
+	t.Run("plain bucket without sidecars", func(t *testing.T) {
+		db := openTTLTestDB(t)
+		require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+			b, err := tx.CreateBucketIfNotExists([]byte("plain"))
+			if err != nil {
+				return err
+			}
+			return b.Put([]byte("k"), []byte("v"))
+		}))
+		require.NoError(t, db.VerifyTTL([]byte("plain")))
+		require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+			return tx.VerifyTTL([]byte("plain"))
+		}))
+		d, a, b := ttlCounts(t, db, "plain")
+		require.Equal(t, [3]int{1, 0, 0}, [3]int{d, a, b})
+	})
+
+	t.Run("ttl keys healthy", func(t *testing.T) {
+		db := openTTLTestDB(t)
+		pinTTLNow(t, base)
+		require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+			_, err := tx.CreateBucketIfNotExists([]byte("h"))
+			return err
+		}))
+		require.NoError(t, db.PutWithTTL([]byte("h"), []byte("k1"), []byte("v1"), time.Hour))
+		require.NoError(t, db.PutWithTTL([]byte("h"), []byte("k2"), []byte("v2"), 24*time.Hour))
+		require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+			return tx.Bucket([]byte("h")).Put([]byte("plain"), []byte("p"))
+		}))
+		d0, a0, b0 := ttlCounts(t, db, "h")
+		require.Equal(t, [3]int{3, 2, 2}, [3]int{d0, a0, b0})
+		require.NoError(t, db.VerifyTTL([]byte("h")))
+		require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+			return tx.VerifyTTL([]byte("h"))
+		}))
+		d1, a1, b1 := ttlCounts(t, db, "h")
+		require.Equal(t, [3]int{d0, a0, b0}, [3]int{d1, a1, b1}, "healthy verify must not write")
+	})
+
+	t.Run("post-sweep converged", func(t *testing.T) {
+		db := openTTLTestDB(t)
+		pinTTLNow(t, base)
+		require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+			_, err := tx.CreateBucketIfNotExists([]byte("s"))
+			return err
+		}))
+		require.NoError(t, db.PutWithTTL([]byte("s"), []byte("k"), []byte("v"), time.Hour))
+		_, _, err := db.SweepTTL([]byte("s"), 10, base.Add(2*time.Hour))
+		require.NoError(t, err)
+		require.NoError(t, db.VerifyTTL([]byte("s")))
+		d, a, b := ttlCounts(t, db, "s")
+		require.Equal(t, [3]int{0, 0, 0}, [3]int{d, a, b})
+	})
+}
+
+func TestVerifyTTL_CorruptFixtures(t *testing.T) {
+	base := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+
+	seed := func(t *testing.T) *gneiss.DB {
+		t.Helper()
+		db := openTTLTestDB(t)
+		pinTTLNow(t, base)
+		require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+			_, err := tx.CreateBucketIfNotExists([]byte("v"))
+			return err
+		}))
+		require.NoError(t, db.PutWithTTL([]byte("v"), []byte("k"), []byte("val"), time.Hour))
+		require.NoError(t, db.VerifyTTL([]byte("v")), "seed must verify clean")
+		return db
+	}
+
+	cases := []struct {
+		name     string
+		breakIt  func(t *testing.T, db *gneiss.DB)
+		sentinel error
+	}{
+		{
+			name: "corrupt at-entry",
+			breakIt: func(t *testing.T, db *gneiss.DB) {
+				t.Helper()
+				require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+					return tx.Bucket([]byte("__ttl_v_at")).Put([]byte("k"), []byte("bogus"))
+				}))
+			},
+			sentinel: gerr.ErrTTLCorrupt,
+		},
+		{
+			name: "orphan sidecars after bare delete",
+			breakIt: func(t *testing.T, db *gneiss.DB) {
+				t.Helper()
+				require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+					return tx.Bucket([]byte("v")).Delete([]byte("k"))
+				}))
+			},
+			sentinel: gerr.ErrTTLCorrupt,
+		},
+		{
+			name: "orphan byexp without at",
+			breakIt: func(t *testing.T, db *gneiss.DB) {
+				t.Helper()
+				require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+					return tx.Bucket([]byte("__ttl_v_at")).Delete([]byte("k"))
+				}))
+			},
+			sentinel: gerr.ErrTTLCorrupt,
+		},
+		{
+			name: "at/byexp deadline skew",
+			breakIt: func(t *testing.T, db *gneiss.DB) {
+				t.Helper()
+				require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+					var raw [8]byte
+					raw[7] = 9 // valid 8-byte encoding, wrong deadline
+					return tx.Bucket([]byte("__ttl_v_at")).Put([]byte("k"), raw[:])
+				}))
+			},
+			sentinel: gerr.ErrTTLCorrupt,
+		},
+		{
+			name: "malformed byexp key",
+			breakIt: func(t *testing.T, db *gneiss.DB) {
+				t.Helper()
+				require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+					return tx.Bucket([]byte("__ttl_v_byexp")).Put([]byte("bad-byexp-key"), nil)
+				}))
+			},
+			sentinel: gerr.ErrTTLCorrupt,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := seed(t)
+			tc.breakIt(t, db)
+			d0, a0, b0 := ttlCounts(t, db, "v")
+			err := db.VerifyTTL([]byte("v"))
+			requireE2Op(t, err, "ttl-verify", tc.sentinel)
+			require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+				verr := tx.VerifyTTL([]byte("v"))
+				require.ErrorIs(t, verr, tc.sentinel)
+				var e2 *gneiss.E2Error
+				require.True(t, errors.As(verr, &e2), "expected *E2Error, got %T", verr)
+				require.Equal(t, "ttl-verify", e2.Op)
+				return nil
+			}))
+			d1, a1, b1 := ttlCounts(t, db, "v")
+			require.Equal(t, [3]int{d0, a0, b0}, [3]int{d1, a1, b1}, "verifier must not write")
+		})
+	}
+
+	t.Run("missing bucket", func(t *testing.T) {
+		db := openTTLTestDB(t)
+		err := db.VerifyTTL([]byte("absent"))
+		requireE2Op(t, err, "ttl-verify", gerr.ErrBucketNotFound)
+		err = db.View(func(tx *gneiss.Tx) error {
+			return tx.VerifyTTL([]byte("absent"))
+		})
+		requireE2Op(t, err, "ttl-verify", gerr.ErrBucketNotFound)
+	})
+
+	t.Run("closed tx", func(t *testing.T) {
+		db := openTTLTestDB(t)
+		tx, err := db.Begin(false)
+		require.NoError(t, err)
+		require.NoError(t, tx.Rollback())
+		err = tx.VerifyTTL([]byte("v"))
+		requireE2Op(t, err, "ttl-verify", gerr.ErrTxClosed)
+	})
+}

@@ -1,0 +1,13 @@
+PRAGMA writable_schema=ON;
+PRAGMA foreign_keys=OFF;
+BEGIN TRANSACTION;
+CREATE TABLE "users" ("id" INTEGER PRIMARY KEY, "name" TEXT NOT NULL, "age" INTEGER, "score" REAL, "avatar" BLOB);
+CREATE TABLE sqlite_sequence(name,seq);
+DELETE FROM sqlite_sequence;
+INSERT INTO sqlite_sequence VALUES('users',3);
+INSERT INTO "users" VALUES(1,'ada',36,9.5,X'0102FF');
+INSERT INTO "users" VALUES(2,'o''brien',NULL,7.25,NULL);
+INSERT INTO "users" VALUES(3,'zoë',28,8.0,X'');
+CREATE INDEX "idx_users_name" ON "users"("name");
+ANALYZE sqlite_schema;
+COMMIT;

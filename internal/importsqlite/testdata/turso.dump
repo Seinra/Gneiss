@@ -1,0 +1,9 @@
+PRAGMA foreign_keys=OFF;
+BEGIN TRANSACTION;
+CREATE TYPE mood AS ENUM ('ok','tired');
+CREATE TABLE "notes"("id" INTEGER PRIMARY KEY, "body" TEXT);
+CREATE TABLE "__turso_sync_meta"("k" TEXT, "v" TEXT);
+INSERT INTO "__turso_sync_meta" VALUES('x','y');
+INSERT INTO "notes" VALUES(1,'hello; world -- not a comment /* nope */');
+INSERT INTO "notes" VALUES(2,'it''s "quoted"');
+COMMIT;

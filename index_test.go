@@ -509,3 +509,224 @@ func TestIndex_R6_ReindexFull(t *testing.T) {
 	require.Equal(t, []string{"k1", "k2"}, idxSeek(t, db, "rf", "alpha"))
 	require.Equal(t, []string{"k2"}, idxSeek(t, db, "rf", "beta"))
 }
+
+// T2 verifiers (S2): VerifyIndex read-only entry/bykey/data consistency
+// (D4 layout). Table-driven + TempDir; no t.Parallel (extractor registry
+// is process-global). Every rejection asserts the tree is unchanged.
+func TestVerifyIndex_Healthy(t *testing.T) {
+	t.Run("populated index verifies", func(t *testing.T) {
+		db := idxOpenDB(t)
+		idxCreate(t, db, "vx-h", "docs", "v1")
+		idxPut(t, db, "docs", "k1", "alpha beta")
+		idxPut(t, db, "docs", "k2", "beta gamma")
+		idxPut(t, db, "docs", "k3", "delta")
+		d0, e0, b0, c0 := idxState(t, db, "docs", "vx-h")
+		require.Equal(t, [4]int{3, 5, 3, 2}, [4]int{d0, e0, b0, c0})
+		require.NoError(t, db.VerifyIndex([]byte("vx-h")))
+		require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+			return tx.VerifyIndex([]byte("vx-h"))
+		}))
+		d1, e1, b1, c1 := idxState(t, db, "docs", "vx-h")
+		require.Equal(t, [4]int{d0, e0, b0, c0}, [4]int{d1, e1, b1, c1}, "healthy verify must not write")
+	})
+
+	t.Run("empty index verifies", func(t *testing.T) {
+		db := idxOpenDB(t)
+		idxCreate(t, db, "vx-empty", "docs", "v1")
+		require.NoError(t, db.VerifyIndex([]byte("vx-empty")))
+		d, e, b, c := idxState(t, db, "docs", "vx-empty")
+		require.Equal(t, [4]int{0, 0, 0, 2}, [4]int{d, e, b, c})
+	})
+
+	t.Run("post-delete verifies", func(t *testing.T) {
+		db := idxOpenDB(t)
+		idxCreate(t, db, "vx-del", "docs", "v1")
+		idxPut(t, db, "docs", "k1", "alpha beta")
+		idxPut(t, db, "docs", "k2", "beta")
+		require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+			return tx.DeleteIndexed([]byte("docs"), []byte("k1"))
+		}))
+		require.NoError(t, db.VerifyIndex([]byte("vx-del")))
+		d, _, b, _ := idxState(t, db, "docs", "vx-del")
+		require.Equal(t, 1, d)
+		require.Equal(t, 1, b)
+	})
+}
+
+func TestVerifyIndex_CorruptFixtures(t *testing.T) {
+	seed := func(t *testing.T, name string) *gneiss.DB {
+		t.Helper()
+		db := idxOpenDB(t)
+		idxCreate(t, db, name, "docs", "v1")
+		idxPut(t, db, "docs", "k1", "alpha beta")
+		idxPut(t, db, "docs", "k2", "beta gamma")
+		require.NoError(t, db.VerifyIndex([]byte(name)), "seed must verify clean")
+		return db
+	}
+
+	checkUnchanged := func(t *testing.T, db *gneiss.DB, name string, before [4]int) {
+		t.Helper()
+		d, e, b, c := idxState(t, db, "docs", name)
+		require.Equal(t, before, [4]int{d, e, b, c}, "verifier must not write")
+	}
+
+	cases := []struct {
+		name     string
+		idx      string
+		breakIt  func(t *testing.T, db *gneiss.DB, idx string)
+		sentinel error
+	}{
+		{
+			name: "corrupt bykey",
+			idx:  "vx-c1",
+			breakIt: func(t *testing.T, db *gneiss.DB, idx string) {
+				t.Helper()
+				_, by, _ := idxBuckets(idx)
+				require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+					return tx.Bucket(by).Put([]byte("k1"), []byte{0x80})
+				}))
+			},
+			sentinel: gerr.ErrIdxCorrupt,
+		},
+		{
+			name: "orphan entry without bykey or data",
+			idx:  "vx-c2",
+			breakIt: func(t *testing.T, db *gneiss.DB, idx string) {
+				t.Helper()
+				en, _, _ := idxBuckets(idx)
+				ghost := []byte{4, 'z', 'e', 't', 'a', 0, 'g', 'h', 'o', 's', 't'}
+				require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+					return tx.Bucket(en).Put(ghost, nil)
+				}))
+			},
+			sentinel: gerr.ErrIdxCorrupt,
+		},
+		{
+			name: "orphan bykey without data",
+			idx:  "vx-c3",
+			breakIt: func(t *testing.T, db *gneiss.DB, idx string) {
+				t.Helper()
+				_, by, _ := idxBuckets(idx)
+				raw := []byte{5, 'a', 'l', 'p', 'h', 'a'}
+				require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+					return tx.Bucket(by).Put([]byte("ghost"), raw)
+				}))
+			},
+			sentinel: gerr.ErrIdxCorrupt,
+		},
+		{
+			name: "bykey/data skew after bare put",
+			idx:  "vx-c4",
+			breakIt: func(t *testing.T, db *gneiss.DB, idx string) {
+				t.Helper()
+				require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+					return tx.Bucket([]byte("docs")).Put([]byte("k1"), []byte("omega"))
+				}))
+			},
+			sentinel: gerr.ErrIdxCorrupt,
+		},
+		{
+			name: "missing entry for live value",
+			idx:  "vx-c5",
+			breakIt: func(t *testing.T, db *gneiss.DB, idx string) {
+				t.Helper()
+				en, _, _ := idxBuckets(idx)
+				live := []byte{5, 'a', 'l', 'p', 'h', 'a', 0, 'k', '1'}
+				require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+					return tx.Bucket(en).Delete(live)
+				}))
+			},
+			sentinel: gerr.ErrIdxCorrupt,
+		},
+		{
+			name: "extra entry value outside bykey",
+			idx:  "vx-c6",
+			breakIt: func(t *testing.T, db *gneiss.DB, idx string) {
+				t.Helper()
+				en, _, _ := idxBuckets(idx)
+				extra := []byte{4, 'z', 'e', 't', 'a', 0, 'k', '1'}
+				require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+					return tx.Bucket(en).Put(extra, nil)
+				}))
+			},
+			sentinel: gerr.ErrIdxCorrupt,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := seed(t, tc.idx)
+			tc.breakIt(t, db, tc.idx)
+			d, e, b, c := idxState(t, db, "docs", tc.idx)
+			before := [4]int{d, e, b, c}
+			var valBefore []byte
+			require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+				valBefore = append([]byte(nil), tx.Bucket([]byte("docs")).Get([]byte("k1"))...)
+				return nil
+			}))
+			err := db.VerifyIndex([]byte(tc.idx))
+			requireE2Op(t, err, "idx-verify", tc.sentinel)
+			require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+				verr := tx.VerifyIndex([]byte(tc.idx))
+				require.ErrorIs(t, verr, tc.sentinel)
+				var e2 *gneiss.E2Error
+				require.True(t, errors.As(verr, &e2), "expected *E2Error, got %T", verr)
+				require.Equal(t, "idx-verify", e2.Op)
+				return nil
+			}))
+			checkUnchanged(t, db, tc.idx, before)
+			require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+				require.Equal(t, valBefore, tx.Bucket([]byte("docs")).Get([]byte("k1")), "data bytes intact")
+				return nil
+			}))
+		})
+	}
+
+	t.Run("missing extractor", func(t *testing.T) {
+		db := idxOpenDB(t)
+		require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+			if _, err := tx.CreateBucketIfNotExists([]byte("docs")); err != nil {
+				return err
+			}
+			return tx.CreateIndex([]byte("vx-noext"), []byte("docs"), gneiss.IndexOpts{VersionKey: "v1"})
+		}))
+		d, e, b, c := idxState(t, db, "docs", "vx-noext")
+		before := [4]int{d, e, b, c}
+		err := db.VerifyIndex([]byte("vx-noext"))
+		requireE2Op(t, err, "idx-verify", gerr.ErrIdxNoExtractor)
+		d, e, b, c = idxState(t, db, "docs", "vx-noext")
+		require.Equal(t, before, [4]int{d, e, b, c}, "verifier must not write")
+	})
+
+	t.Run("failing extractor surfaces", func(t *testing.T) {
+		db := seed(t, "vx-boom")
+		boom := errors.New("boom")
+		idxRegister(t, "vx-boom", func(_, _ []byte) ([]string, error) { return nil, boom })
+		d, e, b, c := idxState(t, db, "docs", "vx-boom")
+		before := [4]int{d, e, b, c}
+		err := db.VerifyIndex([]byte("vx-boom"))
+		require.ErrorIs(t, err, boom)
+		var e2 *gneiss.E2Error
+		require.True(t, errors.As(err, &e2), "expected *E2Error, got %T", err)
+		require.Equal(t, "idx-verify", e2.Op)
+		checkUnchanged(t, db, "vx-boom", before)
+	})
+
+	t.Run("missing index", func(t *testing.T) {
+		db := idxOpenDB(t)
+		err := db.VerifyIndex([]byte("vx-absent"))
+		requireE2Op(t, err, "idx-verify", gerr.ErrBucketNotFound)
+		err = db.View(func(tx *gneiss.Tx) error {
+			return tx.VerifyIndex([]byte("vx-absent"))
+		})
+		requireE2Op(t, err, "idx-verify", gerr.ErrBucketNotFound)
+	})
+
+	t.Run("closed tx", func(t *testing.T) {
+		db := idxOpenDB(t)
+		tx, err := db.Begin(false)
+		require.NoError(t, err)
+		require.NoError(t, tx.Rollback())
+		err = tx.VerifyIndex([]byte("vx-h"))
+		requireE2Op(t, err, "idx-verify", gerr.ErrTxClosed)
+	})
+}
