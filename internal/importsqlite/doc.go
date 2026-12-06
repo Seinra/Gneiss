@@ -28,10 +28,19 @@
 // the current chunk sits in RAM. Commits go through db.Batch with an
 // idempotent pure-Put fn, sized by the Compact txMaxSize byte rule.
 // Data rows use bare Put during the load (a pinned test proves bare Put
-// leaves _idx_*/_fts_* sidecars untouched); TTL columns use PutWithTTL
-// inline. Resume is re-run: Put overwrites and Reindex rebuilds, so no
-// checkpoint sidecar exists; --skip-rows fast-forwards while keeping
-// dump-ordinal keys stable.
+// leaves _idx_*/_fts_* sidecars untouched); only rows whose TTLForRow
+// reports hasTTL use PutWithTTL, row by row opt-in (pinned test: a row
+// without TTL is exactly one bare Put with no __ttl_* sidecars). Never
+// PutIndexed/FTSIndex per row: fan-out is deferred to Reindex (T3).
+// Declare only secondary/FTS indexes in real use: each declared index
+// costs one Reindex pass plus permanent _idx_*/_fts_* sidecar bytes, so
+// an unused index is pure write amplification — prune secondaries to
+// real use. Never index a BLOB column: secondary extraction fails
+// closed at Reindex before mutating (pinned test, codec unchanged),
+// and FTS skips blob values (no tokenizable text). Resume is re-run:
+// Put overwrites and Reindex rebuilds, so no checkpoint sidecar
+// exists; --skip-rows fast-forwards while keeping dump-ordinal keys
+// stable.
 //
 // Reindex + verify (D5). One write tx per declared index: ReindexIndex
 // for secondary indexes, ReindexFTSClear plus per-row FTSIndex for FTS
