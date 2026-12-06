@@ -1,0 +1,6 @@
+PRAGMA foreign_keys=OFF;
+BEGIN TRANSACTION;
+CREATE TABLE "kv"("k" TEXT, "v" TEXT);
+INSERT INTO "kv"(rowid,"k","v") VALUES(41,'a','alpha');
+INSERT INTO "kv"(rowid,"k","v") VALUES(42,'b','it''s; quoted -- yes /* ok */');
+COMMIT;

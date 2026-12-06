@@ -1,0 +1,56 @@
+{
+  "rows": [
+    {
+      "table": "users",
+      "line": 8,
+      "vals": [
+        "i:1",
+        "s:ada",
+        "i:36",
+        "f:9.5",
+        "b:0102ff"
+      ]
+    },
+    {
+      "table": "users",
+      "line": 9,
+      "vals": [
+        "i:2",
+        "s:o'brien",
+        "null",
+        "f:7.25",
+        "null"
+      ]
+    },
+    {
+      "table": "users",
+      "line": 10,
+      "vals": [
+        "i:3",
+        "s:zoë",
+        "i:28",
+        "f:8",
+        "b:"
+      ]
+    }
+  ],
+  "skipped": {
+    "analyze": 1,
+    "index": 1,
+    "pragma": 2,
+    "system": 3
+  },
+  "tables": [
+    {
+      "name": "users",
+      "ddl": "CREATE TABLE \"users\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL, \"age\" INTEGER, \"score\" REAL, \"avatar\" BLOB)",
+      "columns": [
+        "id",
+        "name",
+        "age",
+        "score",
+        "avatar"
+      ]
+    }
+  ]
+}
