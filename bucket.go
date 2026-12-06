@@ -25,10 +25,24 @@ const (
 // DefaultFillPercent is the percentage that split pages are filled.
 // This value can be changed by setting Bucket.FillPercent. The default 0.5
 // is preserved: it stays best for random writes. For append-only bulk loads
-// (see DB.BulkPut), set Bucket.FillPercent to the 0.9/0.95 preset inside
+// (see DB.BulkPut), set Bucket.FillPercent to the append-only preset inside
 // each write transaction before the Puts; fuller pages split later, so the
-// load allocates fewer pages and the file grows less.
+// load allocates fewer pages and the file grows less (see
+// AppendOnlyFillPercent for which value to pick).
 const DefaultFillPercent = 0.5
+
+// AppendOnlyFillPercent and AppendOnlyDenseFillPercent are the named
+// append-only fill presets for Bucket.FillPercent. Use AppendOnlyFillPercent
+// for append-mostly bulk loads; use AppendOnlyDenseFillPercent only for
+// strictly sequential bulk loads whose pages are filled once and never
+// revisited with out-of-order inserts (denser, but any out-of-order insert
+// pays a steeper split). Keep DefaultFillPercent for random writes.
+// Values outside [0.1, 1.0] clamp to that range at split time.
+const AppendOnlyFillPercent = 0.9
+
+// AppendOnlyDenseFillPercent is the denser append-only fill preset; see
+// AppendOnlyFillPercent for the selection rule and the clamp range.
+const AppendOnlyDenseFillPercent = 0.95
 
 // noCopy may be added to structs which must not be copied after the first
 // use. It makes `go vet` (copylocks check) report any by-value copy.
@@ -63,10 +77,11 @@ type Bucket struct {
 	// Sets the threshold for filling nodes when they split. By default,
 	// the bucket will fill to 50% but it can be useful to increase this
 	// amount if you know that your write workloads are mostly append-only.
-	// Operable preset: set 0.9/0.95 per write transaction for append-only
-	// bulk loads (see DB.BulkPut) so pages split later and the file grows
-	// less; keep the 0.5 default for random writes. Out-of-range values
-	// clamp to [0.1, 1.0] at split time.
+	// Operable preset: set to AppendOnlyFillPercent per write transaction
+	// for append-only bulk loads (see DB.BulkPut; AppendOnlyFillPercent
+	// documents when to prefer the denser option) so pages split later and
+	// the file grows less; keep the default for random writes. The clamp
+	// range is documented with the preset.
 	//
 	// This is non-persisted across transactions so it must be set in every Tx.
 	FillPercent float64

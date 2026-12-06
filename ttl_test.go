@@ -250,6 +250,7 @@ func TestTTL_R2_BareDeleteOrphanConverges(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, swept, "orphan sidecars count as swept")
 	require.Nil(t, next)
+	// R3-tail: a full sweep converges to exactly (data, at, byexp) = (0, 0, 0).
 	data, at, byexp = ttlCounts(t, db, "r2c")
 	require.Equal(t, 0, data)
 	require.Equal(t, 0, at)
@@ -347,6 +348,8 @@ func TestTTL_R3_SweepBatching(t *testing.T) {
 	}
 	now := base.Add(2 * time.Hour)
 
+	// next is report-only: non-nil means work remains, nil means done.
+	// There is no resume cursor to feed back; each call re-scans from the head.
 	swept, next, err := db.SweepTTL([]byte("r3"), 2, now)
 	require.NoError(t, err)
 	require.Equal(t, 2, swept)
@@ -730,6 +733,7 @@ func TestVerifyTTL_Healthy(t *testing.T) {
 		_, _, err := db.SweepTTL([]byte("s"), 10, base.Add(2*time.Hour))
 		require.NoError(t, err)
 		require.NoError(t, db.VerifyTTL([]byte("s")))
+		// R3-tail: an all-due bucket swept clean reads exactly (0, 0, 0).
 		d, a, b := ttlCounts(t, db, "s")
 		require.Equal(t, [3]int{0, 0, 0}, [3]int{d, a, b})
 	})

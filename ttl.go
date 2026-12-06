@@ -17,9 +17,9 @@
 //
 // Passive reads: GetLive/SeekLivePrefix filter expired keys without
 // mutating. Physical deletion: explicit batched SweepTTL,
-// collect-then-mutate with resume `next`, atomic per batch (the normal
-// rollback path covers a mid-sweep crash), fail-closed. No background
-// sweeper in the MVP (follow-up).
+// collect-then-mutate with report-only `next`, atomic per batch (the
+// normal rollback path covers a mid-sweep crash), fail-closed. No
+// background sweeper in the MVP (follow-up).
 package gneiss
 
 import (
@@ -349,10 +349,14 @@ type ttlDueEntry struct {
 // entry aborts the batch with zero deletes committed.
 //
 // It returns swept (processed entries, including data-less orphans that
-// only prune sidecars) and next, the first unvisited byexp key when the
-// scan stopped at the limit (nil when the scan reached a not-due entry or
-// the end: byexp order means no more due entries remain). limit <= 0 is a
-// (0, nil, nil) no-op.
+// only prune sidecars) and next, a report-only signal: a copy of the first
+// unvisited byexp key when the scan stopped at the limit, nil when the scan
+// reached a not-due entry or the end (byexp order means no more due entries
+// remain). next is informational only — SweepTTL takes no resume cursor, so
+// callers resume by calling again (processed keys were already deleted, so
+// the next call re-scans from the head). limit <= 0 is a (0, nil, nil)
+// no-op. Once every due entry is swept, (data, at, byexp) counts converge to
+// exactly (0, 0, 0) for an all-due bucket (R3-tail).
 //
 // Fail-closed: missing bucket → ErrBucketNotFound; read-only/closed tx →
 // ErrTxNotWritable/ErrTxClosed; a bucket holding an append-log counter

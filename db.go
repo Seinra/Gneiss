@@ -770,14 +770,13 @@ func (db *DB) CheckpointWAL() error {
 }
 
 // CheckpointIfNeeded is the explicit opt-in checkpoint helper for WAL-size
-// tuning (T2, S1+S3+S4). It checks the WAL size against the caller-chosen
-// threshold in bytes via Size/NeedsCheckpoint and truncates up to the last
-// passively marked safe point only when the threshold is reached. It never
-// runs on the hot path: commits, beginRWTx and BulkPut never call it, so a
-// bursty loader pays no checkpoint work per commit and a steady writer
-// controls p99 by choosing when to call it (production guidance: 256MiB by
-// default, with a per-workload threshold; pin tiny values in tests, never
-// real GiBs).
+// tuning. It checks the WAL size against the caller-chosen threshold in
+// bytes via Size/NeedsCheckpoint and truncates up to the last passively
+// marked safe point only when the threshold is reached. It never runs on
+// the hot path: commits, beginRWTx and BulkPut never call it, so a bursty
+// loader pays no checkpoint work per commit and a steady writer keeps tail
+// latency under control by choosing when to call it; the threshold is always
+// caller-chosen, never a fixed production default.
 //
 // Fail-closed: with a nil WAL handle (read-only or never-opened sidecar) it
 // reports did-not-run and nil error, matching CheckpointWAL; with an active
@@ -793,8 +792,8 @@ func (db *DB) CheckpointWAL() error {
 // checkpoint exclusion and every one succeeds. A writer beginning between
 // the threshold check and the delegated CheckpointWAL either fails that
 // call closed or waits on the exclusion; it never runs concurrently with
-// the truncate. Durability is unchanged:
-// NoSync still governs both files (T4 owns any NoSync change, not this path).
+// the truncate. Durability is unchanged: the sync flags govern both files
+// exactly as before, and this helper changes none of them.
 func (db *DB) CheckpointIfNeeded(threshold uint64) (bool, error) {
 	if db.wal == nil {
 		return false, nil
@@ -1640,10 +1639,11 @@ type BulkReport struct {
 // Durability is unchanged: every batch commits through Update/Commit,
 // so DB.NoSync governs BulkPut exactly as it governs Update (T4 owns
 // any NoSync change, not this path). For append-only bulk loads, set
-// Bucket.FillPercent to the 0.9/0.95 preset inside each write transaction
-// before the Puts: fuller pages split later, so the load allocates fewer
-// pages and the file grows less (steady-state reads pay no penalty; the
-// default 0.5 stays best for random writes). FillPercent is per-Tx and
+// Bucket.FillPercent to the AppendOnlyFillPercent preset inside each write
+// transaction before the Puts (see bucket.go for when to prefer the denser
+// option): fuller pages split later, so the load allocates fewer pages and
+// the file grows less (steady-state reads pay no penalty; the default stays
+// best for random writes). FillPercent is per-Tx and
 // non-persisted, so every bulk transaction must set it again.
 //
 // A non-positive batchSize selects DefaultBulkBatchSize. An empty pairs
