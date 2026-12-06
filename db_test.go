@@ -1610,6 +1610,162 @@ func TestDB_Batch_GroupCommit_Pin(t *testing.T) {
 	}))
 }
 
+// TestDB_BulkPut_ChunksOneTxPerBatch pins T1 S1+S2 (sequential bulk path):
+// N pairs with batchSize B commit ceil(N/B) transactions, so one BulkPut
+// pays 1 WAL commit record per batch instead of 1 per pair (S2 cause:
+// 1 Update = 1 Tx = spill + double data+WAL write + 2 fsyncs).
+func TestDB_BulkPut_ChunksOneTxPerBatch(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("widgets"))
+		return createError
+	}))
+
+	const pairCount = 10
+	const batchSize = 3
+	pairs := make([]gneiss.BulkPair, pairCount)
+	for i := range pairs {
+		pairs[i] = gneiss.BulkPair{Key: u64tob(uint64(i)), Value: []byte(fmt.Sprintf("value-%d", i))}
+	}
+
+	walPath := db.Path() + ".wal"
+	pageSize := db.Info().PageSize
+	countCommitted := func() int {
+		records, readError := wal.ReadCommitted(walPath, pageSize)
+		require.NoError(t, readError)
+		return len(records)
+	}
+
+	before := countCommitted()
+	report, bulkError := db.BulkPut([]byte("widgets"), pairs, batchSize)
+	require.NoError(t, bulkError)
+	require.Equal(t, 4, report.CommittedBatches, "10 pairs at batchSize 3 must commit 4 batches")
+	require.Equal(t, pairCount, report.CommittedKeys)
+	require.Equal(t, 4, countCommitted()-before, "one BulkPut must append exactly 1 WAL commit record per batch")
+
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		bucket := tx.Bucket([]byte("widgets"))
+		require.NotNil(t, bucket)
+		for i := 0; i < pairCount; i++ {
+			require.Equal(t, []byte(fmt.Sprintf("value-%d", i)), bucket.Get(u64tob(uint64(i))), "key %d missing or wrong", i)
+		}
+		return nil
+	}))
+}
+
+// TestDB_BulkPut_FailClosed pins T1 S2 fail-closed semantics: a Put
+// failure rolls back its own batch, aborts the load, and reports the
+// durable prefix. Earlier batches stay committed, the failing batch
+// leaves no partial keys, and later pairs are never attempted.
+func TestDB_BulkPut_FailClosed(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("widgets"))
+		return createError
+	}))
+
+	// Batch layout at batchSize 2: [good,good] [blank,good] [good,good].
+	// The blank key fails batch 1; batch 2 must never run.
+	pairs := []gneiss.BulkPair{
+		{Key: u64tob(1), Value: []byte("one")},
+		{Key: u64tob(2), Value: []byte("two")},
+		{Key: []byte{}, Value: []byte("blank-key-fails")},
+		{Key: u64tob(4), Value: []byte("four")},
+		{Key: u64tob(5), Value: []byte("five")},
+		{Key: u64tob(6), Value: []byte("six")},
+	}
+
+	report, bulkError := db.BulkPut([]byte("widgets"), pairs, 2)
+	require.Error(t, bulkError)
+	require.ErrorIs(t, bulkError, berrors.ErrKeyRequired)
+	require.Equal(t, 1, report.CommittedBatches, "only the first batch is durable")
+	require.Equal(t, 2, report.CommittedKeys)
+
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		bucket := tx.Bucket([]byte("widgets"))
+		require.NotNil(t, bucket)
+		require.Equal(t, []byte("one"), bucket.Get(u64tob(1)))
+		require.Equal(t, []byte("two"), bucket.Get(u64tob(2)))
+		require.Nil(t, bucket.Get(u64tob(4)), "failing batch must roll back its own good key")
+		require.Nil(t, bucket.Get(u64tob(5)), "pairs after the failure must never be attempted")
+		require.Nil(t, bucket.Get(u64tob(6)), "pairs after the failure must never be attempted")
+		return nil
+	}))
+}
+
+// TestDB_BulkPut_MissingBucket pins T1 fail-closed entry guard: an
+// unknown bucket aborts before writing anything and commits zero batches.
+func TestDB_BulkPut_MissingBucket(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+
+	pairs := []gneiss.BulkPair{{Key: u64tob(1), Value: []byte("one")}}
+	report, bulkError := db.BulkPut([]byte("no-such-bucket"), pairs, 10)
+	require.ErrorIs(t, bulkError, berrors.ErrBucketNotFound)
+	require.Equal(t, gneiss.BulkReport{}, report)
+}
+
+// TestDB_BulkPut_StatsObservable pins T1 S1+S4 observability: committed
+// batches and keys accumulate in DB.Stats and diff cleanly through Sub,
+// so a loader can prove the amortization instead of assuming it.
+func TestDB_BulkPut_StatsObservable(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("widgets"))
+		return createError
+	}))
+
+	before := db.Stats()
+	pairs := []gneiss.BulkPair{
+		{Key: u64tob(1), Value: []byte("one")},
+		{Key: u64tob(2), Value: []byte("two")},
+		{Key: u64tob(3), Value: []byte("three")},
+	}
+	report, bulkError := db.BulkPut([]byte("widgets"), pairs, 2)
+	require.NoError(t, bulkError)
+	require.Equal(t, 2, report.CommittedBatches)
+	require.Equal(t, 3, report.CommittedKeys)
+
+	diff := db.Stats()
+	delta := diff.Sub(&before)
+	require.Equal(t, 2, delta.BulkPutBatches, "stats must observe the 2 committed batches")
+	require.Equal(t, 3, delta.BulkPutKeys, "stats must observe the 3 committed keys")
+}
+
+// TestDB_BulkPut_DurabilityDefault pins T1 S3: BulkPut changes nothing
+// about durability. NoSync stays as the caller left it, and committed
+// batches survive close/reopen like any Update commit (NoSync behavior
+// itself is T4, explicitly out of scope here).
+func TestDB_BulkPut_DurabilityDefault(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("widgets"))
+		return createError
+	}))
+
+	require.False(t, db.NoSync, "precondition: default run has sync enabled")
+	pairs := []gneiss.BulkPair{
+		{Key: u64tob(1), Value: []byte("one")},
+		{Key: u64tob(2), Value: []byte("two")},
+		{Key: u64tob(3), Value: []byte("three")},
+	}
+	report, bulkError := db.BulkPut([]byte("widgets"), pairs, 2)
+	require.NoError(t, bulkError)
+	require.Equal(t, 2, report.CommittedBatches)
+	require.False(t, db.NoSync, "BulkPut must not flip the NoSync durability knob")
+
+	db.MustClose()
+	db.MustReopen()
+	require.False(t, db.NoSync)
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		bucket := tx.Bucket([]byte("widgets"))
+		require.NotNil(t, bucket)
+		require.Equal(t, []byte("one"), bucket.Get(u64tob(1)))
+		require.Equal(t, []byte("two"), bucket.Get(u64tob(2)))
+		require.Equal(t, []byte("three"), bucket.Get(u64tob(3)))
+		return nil
+	}))
+}
+
 // TestDBUnmap verifes that `dataref`, `data` and `datasz` must be reset
 // to zero values respectively after unmapping the db.
 func TestDBUnmap(t *testing.T) {
@@ -2357,4 +2513,105 @@ func u64tob(v uint64) []byte {
 	b := make([]byte, 8)
 	binary.BigEndian.PutUint64(b, v)
 	return b
+}
+
+// TestDB_BulkPut_EmptyNoOp pins T1 S1 no-op guard: an empty pairs slice is a
+// no-op returning a zero report and nil error, committing zero batches,
+// observing zero stats, and appending zero WAL commit records.
+func TestDB_BulkPut_EmptyNoOp(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("widgets"))
+		return createError
+	}))
+
+	walPath := db.Path() + ".wal"
+	pageSize := db.Info().PageSize
+	countCommitted := func() int {
+		records, readError := wal.ReadCommitted(walPath, pageSize)
+		require.NoError(t, readError)
+		return len(records)
+	}
+
+	beforeWAL := countCommitted()
+	beforeStats := db.Stats()
+
+	report, bulkError := db.BulkPut([]byte("widgets"), nil, 10)
+	require.NoError(t, bulkError)
+	require.Equal(t, gneiss.BulkReport{}, report)
+	require.Equal(t, beforeWAL, countCommitted(), "empty BulkPut must append zero WAL commit records")
+
+	afterStats := db.Stats()
+	delta := afterStats.Sub(&beforeStats)
+	require.Equal(t, 0, delta.BulkPutBatches, "empty BulkPut must observe zero batches")
+	require.Equal(t, 0, delta.BulkPutKeys, "empty BulkPut must observe zero keys")
+
+	reportEmpty, emptyError := db.BulkPut([]byte("widgets"), []gneiss.BulkPair{}, 10)
+	require.NoError(t, emptyError)
+	require.Equal(t, gneiss.BulkReport{}, reportEmpty)
+	require.Equal(t, beforeWAL, countCommitted(), "empty slice BulkPut must append zero WAL commit records")
+}
+
+// TestDB_BulkPut_DefaultSize pins T1 S1+S4 default batching: a non-positive
+// batchSize selects common.DefaultBulkBatchSize, so a small load commits a
+// single batch instead of one transaction per pair.
+func TestDB_BulkPut_DefaultSize(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("widgets"))
+		return createError
+	}))
+
+	require.Equal(t, 500, common.DefaultBulkBatchSize, "default bulk batch size guard")
+	require.Greater(t, common.DefaultBulkBatchSize, 3, "precondition: default must exceed probe load")
+
+	pairs := []gneiss.BulkPair{
+		{Key: u64tob(1), Value: []byte("one")},
+		{Key: u64tob(2), Value: []byte("two")},
+		{Key: u64tob(3), Value: []byte("three")},
+	}
+	report, bulkError := db.BulkPut([]byte("widgets"), pairs, 0)
+	require.NoError(t, bulkError)
+	require.Equal(t, 1, report.CommittedBatches, "3 pairs with default batch size must commit 1 batch")
+	require.Equal(t, 3, report.CommittedKeys)
+
+	next := []gneiss.BulkPair{
+		{Key: u64tob(11), Value: []byte("eleven")},
+		{Key: u64tob(12), Value: []byte("twelve")},
+	}
+	reportNeg, negError := db.BulkPut([]byte("widgets"), next, -1)
+	require.NoError(t, negError)
+	require.Equal(t, 1, reportNeg.CommittedBatches, "negative batch size must also select the default")
+	require.Equal(t, 2, reportNeg.CommittedKeys)
+
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		bucket := tx.Bucket([]byte("widgets"))
+		require.NotNil(t, bucket)
+		require.Equal(t, []byte("one"), bucket.Get(u64tob(1)))
+		require.Equal(t, []byte("two"), bucket.Get(u64tob(2)))
+		require.Equal(t, []byte("three"), bucket.Get(u64tob(3)))
+		require.Equal(t, []byte("eleven"), bucket.Get(u64tob(11)))
+		require.Equal(t, []byte("twelve"), bucket.Get(u64tob(12)))
+		return nil
+	}))
+}
+
+// TestDB_BulkPut_StatsZeroBase pins T1 S1+S4 zero base: a fresh DB observes
+// zero bulk counters and diffing identical snapshots through Sub yields zero,
+// so the first loader delta is measured from a clean base.
+func TestDB_BulkPut_StatsZeroBase(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("widgets"))
+		return createError
+	}))
+
+	base := db.Stats()
+	require.Equal(t, 0, base.BulkPutBatches, "fresh DB must report zero bulk batches")
+	require.Equal(t, 0, base.BulkPutKeys, "fresh DB must report zero bulk keys")
+
+	snap := db.Stats()
+	delta := snap.Sub(&base)
+	require.Equal(t, 0, delta.BulkPutBatches, "identical snapshot must diff to zero batches")
+	require.Equal(t, 0, delta.BulkPutKeys, "identical snapshot must diff to zero keys")
 }

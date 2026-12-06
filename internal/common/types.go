@@ -27,6 +27,12 @@ const IgnoreNoSync = runtime.GOOS == "openbsd"
 const (
 	DefaultMaxBatchSize  int = 1000
 	DefaultMaxBatchDelay     = 10 * time.Millisecond
+
+	// DefaultBulkBatchSize is the batch size DB.BulkPut uses when the
+	// caller passes a non-positive batchSize (T1 sequential bulk path,
+	// S1+S2+S4). One commit per batch amortizes spill, the data+WAL
+	// double write, both fsyncs, and the full-freelist write.
+	DefaultBulkBatchSize int = 500
 	DefaultAllocSize         = 16 * 1024 * 1024
 )
 
