@@ -2736,3 +2736,221 @@ func TestDB_FillPercent_SplitRespected(t *testing.T) {
 	highFillPages := fill(0.9)
 	require.Greater(t, lowFillPages, highFillPages, "lower FillPercent must split into more leaf pages (per-Tx respected)")
 }
+
+// TestDB_BulkPutNoSync_ReopenOkPostEpilogue pins T4 S1+S4 (bounded opt-in
+// NoSync window, epilogue A): BulkPutNoSync commits through the window,
+// restores NoSync to the caller value, runs the mandatory epilogue
+// (data Sync + WAL sync + CheckpointWAL), and the loaded keys survive
+// close/reopen. Durability against kill-9 is promised only here, after the
+// epilogue returns nil -- a nil Commit inside the window is NOT durable.
+func TestDB_BulkPutNoSync_ReopenOkPostEpilogue(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("widgets"))
+		return createError
+	}))
+
+	require.False(t, db.NoSync, "precondition: default run has sync enabled")
+	pairs := []gneiss.BulkPair{
+		{Key: u64tob(1), Value: []byte("one")},
+		{Key: u64tob(2), Value: []byte("two")},
+		{Key: u64tob(3), Value: []byte("three")},
+		{Key: u64tob(4), Value: []byte("four")},
+		{Key: u64tob(5), Value: []byte("five")},
+	}
+	report, bulkError := db.BulkPutNoSync([]byte("widgets"), pairs, 2)
+	require.NoError(t, bulkError)
+	require.Equal(t, 3, report.CommittedBatches)
+	require.Equal(t, 5, report.CommittedKeys)
+	require.False(t, db.NoSync, "window must restore NoSync after the epilogue")
+
+	// Epilogue observables: the mandatory checkpoint already ran, so a
+	// second explicit checkpoint is an idempotent no-op success.
+	require.NoError(t, db.CheckpointWAL(), "epilogue must have left the WAL checkpointable")
+
+	db.MustClose()
+	db.MustReopen()
+	require.False(t, db.NoSync, "reopen must preserve the restored flag")
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		bucket := tx.Bucket([]byte("widgets"))
+		require.NotNil(t, bucket)
+		require.Equal(t, []byte("one"), bucket.Get(u64tob(1)))
+		require.Equal(t, []byte("two"), bucket.Get(u64tob(2)))
+		require.Equal(t, []byte("three"), bucket.Get(u64tob(3)))
+		require.Equal(t, []byte("four"), bucket.Get(u64tob(4)))
+		require.Equal(t, []byte("five"), bucket.Get(u64tob(5)))
+		return nil
+	}))
+}
+
+// TestDB_WithNoSyncWindow_RestoresOnFnError pins T4 S3 (defer-restore): a
+// failing window function still restores NoSync and still runs the
+// epilogue, so the next steady write is fully synced and reopen-safe.
+func TestDB_WithNoSyncWindow_RestoresOnFnError(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("widgets"))
+		return createError
+	}))
+
+	sentinel := errors.New("window fn boom")
+	windowError := db.WithNoSyncWindow(func() error {
+		require.False(t, db.NoSync, "R4-001: the window no longer flips the global flag")
+		return sentinel
+	})
+	require.ErrorIs(t, windowError, sentinel)
+	require.False(t, db.NoSync, "flag must restore even when the window fn fails")
+
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		return tx.Bucket([]byte("widgets")).Put(u64tob(1), []byte("one"))
+	}))
+	db.MustClose()
+	db.MustReopen()
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		require.Equal(t, []byte("one"), tx.Bucket([]byte("widgets")).Get(u64tob(1)))
+		return nil
+	}))
+}
+
+// TestDB_WithNoSyncWindow_FailClosedActiveWriter pins T4 S3 (fail-closed
+// entry): with a writer transaction active the window never opens and
+// NoSync is left untouched.
+func TestDB_WithNoSyncWindow_FailClosedActiveWriter(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("widgets"))
+		return createError
+	}))
+
+	writer, beginError := db.Begin(true)
+	require.NoError(t, beginError)
+	windowError := db.WithNoSyncWindow(func() error { return nil })
+	require.Error(t, windowError)
+	require.Contains(t, windowError.Error(), "active write transaction")
+	require.False(t, db.NoSync, "window must never open under an active writer")
+	require.NoError(t, writer.Rollback())
+
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		return tx.Bucket([]byte("widgets")).Put(u64tob(1), []byte("one"))
+	}), "steady path must stay usable after the refused window")
+}
+
+// TestDB_WithNoSyncWindow_EpilogueFailClosed pins T4 S3 + R4-001: an inner
+// begin fails closed, so no overlapping writer ever reaches the epilogue.
+func TestDB_WithNoSyncWindow_EpilogueFailClosed(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("widgets"))
+		return createError
+	}))
+
+	windowError := db.WithNoSyncWindow(func() error {
+		_, beginError := db.Begin(true)
+		return beginError
+	})
+	require.ErrorIs(t, windowError, gneiss.ErrNoSyncWindowActive)
+	require.False(t, db.NoSync, "flag untouched: the window never flips it")
+
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		return tx.Bucket([]byte("widgets")).Put(u64tob(1), []byte("one"))
+	}), "steady path must stay usable after the failed-closed epilogue")
+}
+
+// TestDB_BulkPutNoSync_PreservesCallerNoSyncTrue pins T4 S4 (restore, not
+// force): a caller that already runs with NoSync gets it back unchanged,
+// and the epilogue still fsyncs unconditionally, so the loaded keys
+// survive close/reopen either way.
+func TestDB_BulkPutNoSync_PreservesCallerNoSyncTrue(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("widgets"))
+		return createError
+	}))
+
+	db.NoSync = true
+	pairs := []gneiss.BulkPair{
+		{Key: u64tob(1), Value: []byte("one")},
+		{Key: u64tob(2), Value: []byte("two")},
+	}
+	report, bulkError := db.BulkPutNoSync([]byte("widgets"), pairs, 2)
+	require.NoError(t, bulkError)
+	require.Equal(t, 1, report.CommittedBatches)
+	require.True(t, db.NoSync, "window must restore the caller value, not force false")
+
+	db.MustClose()
+	db.MustReopen()
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		bucket := tx.Bucket([]byte("widgets"))
+		require.NotNil(t, bucket)
+		require.Equal(t, []byte("one"), bucket.Get(u64tob(1)))
+		require.Equal(t, []byte("two"), bucket.Get(u64tob(2)))
+		return nil
+	}))
+}
+
+// TestDB_WithNoSyncWindow_RestoresOnPanic pins T4 S1 (defer-restore): a
+// panicking window function still restores NoSync -- the godoc promises
+// "restore it with defer no matter what" -- so the next steady write is
+// fully synced and reopen-safe. The panic itself propagates to the caller.
+func TestDB_WithNoSyncWindow_RestoresOnPanic(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("widgets"))
+		return createError
+	}))
+
+	require.False(t, db.NoSync, "precondition: default run has sync enabled")
+	func() {
+		defer func() {
+			panicked := recover()
+			require.NotNil(t, panicked, "window fn must propagate its panic")
+		}()
+		_ = db.WithNoSyncWindow(func() error {
+			require.False(t, db.NoSync, "R4-001: the window no longer flips the global flag")
+			panic("window fn boom")
+		})
+	}()
+	require.False(t, db.NoSync, "flag must restore even when the window fn panics")
+
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		return tx.Bucket([]byte("widgets")).Put(u64tob(1), []byte("one"))
+	}))
+	db.MustClose()
+	db.MustReopen()
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		require.Equal(t, []byte("one"), tx.Bucket([]byte("widgets")).Get(u64tob(1)))
+		return nil
+	}))
+}
+
+// TestDB_WithNoSyncWindow_SteadyWriterFailClosed pins R4-001 (T4 S1): a
+// steady Update racing an open window fails closed, never nil-silencioso.
+// Overlap is deterministic: the window signals open, then waits.
+func TestDB_WithNoSyncWindow_SteadyWriterFailClosed(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("widgets"))
+		return createError
+	}))
+
+	started, release := make(chan struct{}), make(chan struct{})
+	var windowDone sync.WaitGroup
+	windowDone.Add(1)
+	var windowErr error
+	go func() {
+		defer windowDone.Done()
+		windowErr = db.WithNoSyncWindow(func() error {
+			close(started)
+			<-release
+			return nil
+		})
+	}()
+	<-started
+	steadyErr := db.Update(func(tx *gneiss.Tx) error {
+		return tx.Bucket([]byte("widgets")).Put(u64tob(1), []byte("one"))
+	})
+	require.ErrorIs(t, steadyErr, gneiss.ErrNoSyncWindowActive)
+	close(release)
+	windowDone.Wait()
+	require.NoError(t, windowErr)
+}

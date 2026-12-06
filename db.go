@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -157,6 +158,10 @@ type DB struct {
 
 	batchMu sync.Mutex
 	batch   *batch
+
+	// noSyncWindow is set while a NoSync window is open (R4-001); only
+	// window-owned txs may begin a writer then. Atomic for lock-free reads.
+	noSyncWindow atomic.Bool
 
 	rwlock sync.Mutex // Allows only one writer at a time.
 
@@ -1260,7 +1265,7 @@ func (db *DB) Begin(writable bool) (t *Tx, err error) {
 	}
 
 	if writable {
-		return db.beginRWTx()
+		return db.beginRWTxInternal(false)
 	}
 	return db.beginTx()
 }
@@ -1340,7 +1345,7 @@ func (db *DB) beginTx() (*Tx, error) {
 	return t, nil
 }
 
-func (db *DB) beginRWTx() (*Tx, error) {
+func (db *DB) beginRWTxInternal(windowed bool) (*Tx, error) {
 	// If the database was opened with Options.ReadOnly, return an error.
 	if db.readOnly {
 		return nil, berrors.ErrDatabaseReadOnly
@@ -1361,6 +1366,12 @@ func (db *DB) beginRWTx() (*Tx, error) {
 		return nil, berrors.ErrDatabaseNotOpen
 	}
 
+	// R4-001: fail closed while a window is open (checked under metalock).
+	if db.noSyncWindow.Load() && !windowed {
+		db.rwlock.Unlock()
+		return nil, ErrNoSyncWindowActive
+	}
+
 	// Exit if the database is not correctly mapped.
 	if db.data == nil {
 		db.rwlock.Unlock()
@@ -1370,6 +1381,7 @@ func (db *DB) beginRWTx() (*Tx, error) {
 	// Create a transaction associated with the database.
 	t := &Tx{writable: true}
 	t.init(db)
+	t.noSyncWindowed = windowed
 	db.rwtx = t
 	db.freelist.ReleasePendingPages()
 	// R1 checkpoint pasivo (C2): in-memory mark, no I/O on the writer.
@@ -1463,6 +1475,32 @@ func (db *DB) Update(fn func(*Tx) error) error {
 	// Mark as a managed tx so that the inner function cannot manually commit.
 	t.managed = true
 
+	// If an error is returned from the function then rollback and return error.
+	err = fn(t)
+	t.managed = false
+	if err != nil {
+		_ = t.Rollback()
+		return err
+	}
+
+	return t.Commit()
+}
+
+// updateWindowed runs fn in a window-owned write tx (R4-001), the only
+// writer the gate lets through while a window is open.
+func (db *DB) updateWindowed(fn func(*Tx) error) error {
+	t, err := db.beginRWTxInternal(true)
+	if err != nil {
+		return err
+	}
+	// Make sure the transaction rolls back in the event of a panic.
+	defer func() {
+		if t.db != nil {
+			t.rollback()
+		}
+	}()
+	// Mark as a managed tx so that the inner function cannot manually commit.
+	t.managed = true
 	// If an error is returned from the function then rollback and return error.
 	err = fn(t)
 	t.managed = false
@@ -1596,6 +1634,12 @@ type BulkReport struct {
 // A non-positive batchSize selects DefaultBulkBatchSize. An empty pairs
 // slice is a no-op returning a zero report and nil error.
 func (db *DB) BulkPut(bucketName []byte, pairs []BulkPair, batchSize int) (BulkReport, error) {
+	return db.bulkPut(bucketName, pairs, batchSize, db.Update)
+}
+
+// bulkPut runs the BulkPut batches with commit (R4-001: BulkPutNoSync
+// passes the window-owned path, plain BulkPut passes Update).
+func (db *DB) bulkPut(bucketName []byte, pairs []BulkPair, batchSize int, commit func(func(*Tx) error) error) (BulkReport, error) {
 	var report BulkReport
 	if db == nil {
 		return report, berrors.ErrDatabaseNotOpen
@@ -1615,7 +1659,7 @@ func (db *DB) BulkPut(bucketName []byte, pairs []BulkPair, batchSize int) (BulkR
 			end = len(pairs)
 		}
 		chunk := pairs[start:end]
-		commitError := db.Update(func(tx *Tx) error {
+		commitError := commit(func(tx *Tx) error {
 			bucket := tx.Bucket(bucketName)
 			if bucket == nil {
 				return berrors.ErrBucketNotFound
@@ -1638,6 +1682,150 @@ func (db *DB) BulkPut(bucketName []byte, pairs []BulkPair, batchSize int) (BulkR
 			db.stats.BulkPutKeys += len(chunk)
 			db.statlock.Unlock()
 		}
+	}
+	return report, nil
+}
+
+// ErrNoSyncWindowActive fails steady writes racing an open window (R4-001); retry after close.
+var ErrNoSyncWindowActive = errors.New("gneiss: nosync window active")
+
+// WithNoSyncWindow runs fn inside a bounded opt-in NoSync window (T4,
+// S1+S3+S4; frozen design: open the window, run fn, close it with defer,
+// then run the mandatory epilogue A).
+//
+// The window never flips the global DB.NoSync; it marks its own bulk
+// commits per-tx, so steady commits keep syncing exactly as before. The
+// steady path (Update/View/Batch/plain BulkPut) never opens this window;
+// only bursty bulk callers opt in per call (BulkPutNoSync, or a Load
+// routine wrapping its own batches in another package).
+//
+// Durability warning: a nil error from a bulk commit inside the window
+// reports only that bytes reached the OS; it is NOT durable against
+// kill -9 or power loss. Durability is promised only after
+// WithNoSyncWindow (or BulkPutNoSync) itself returns nil, which means the
+// mandatory epilogue A ran: data-file Sync + WAL-file sync + CheckpointWAL.
+// A reopen after a nil return observes everything fn committed; anything
+// less than that (kill -9 mid-window, fn error, epilogue error) promises
+// nothing beyond the pre-window prefix.
+//
+// Fail-closed: with a write transaction active the window never opens and
+// fn never runs (error citing the active write transaction, flag
+// untouched); if a writer is active when the window closes, the epilogue
+// fails closed with the same error instead of syncing or checkpointing
+// underneath it. CheckpointWAL keeps its own identical guard.
+//
+// What this never touches (frozen): the commit order data->WAL+fsync->
+// meta+fsync (tx.go writeMeta), the unconditional tmp.Sync in WAL Truncate
+// (wal.go), IgnoreNoSync/openbsd handling, the fail-closed rwtx guard of
+// the checkpoint itself, best-effort syncDir, Batch merging, and the
+// freelist write path. NoSync still governs both files outside the
+// epilogue, which fsyncs unconditionally on purpose.
+//
+// Concurrency (R4-001): an open window fails steady writers closed at
+// begin with ErrNoSyncWindowActive; BulkPutNoSync commits normally.
+// Retry the steady write after the window closes; it commits fully synced.
+func (db *DB) WithNoSyncWindow(fn func() error) error {
+	if db == nil {
+		return berrors.ErrDatabaseNotOpen
+	}
+	if fn == nil {
+		return fmt.Errorf("gneiss: nosync window: nil function")
+	}
+	db.metalock.Lock()
+	if db.rwtx != nil || db.noSyncWindow.Load() {
+		db.metalock.Unlock()
+		return fmt.Errorf("gneiss: nosync window: active write transaction")
+	}
+	// R4-001: set the window under metalock with the rwtx check; DB.NoSync
+	// is never flipped, bulk speed comes from per-tx marking in writeMeta.
+	db.noSyncWindow.Store(true)
+	db.metalock.Unlock()
+	defer db.noSyncWindow.Store(false) // panic backstop: never wedge steady writers
+	fnErr := fn()
+	db.noSyncWindow.Store(false)
+	if epilogueErr := db.noSyncEpilogue(); epilogueErr != nil {
+		if fnErr != nil {
+			return fmt.Errorf("gneiss: nosync window: %v; epilogue: %w", fnErr, epilogueErr)
+		}
+		return epilogueErr
+	}
+	return fnErr
+}
+
+// noSyncEpilogue is the mandatory T4 epilogue A: fail closed on an active
+// writer, then data-file Sync, then WAL-file sync, then CheckpointWAL. It
+// runs on the restored flag so CheckpointWAL keeps the caller-visible
+// NoSync semantics, while the two explicit syncs are unconditional: after
+// a nil return, everything committed before the epilogue is durable.
+func (db *DB) noSyncEpilogue() error {
+	db.metalock.Lock()
+	active := db.rwtx != nil
+	db.metalock.Unlock()
+	if active {
+		return fmt.Errorf("gneiss: nosync epilogue: active write transaction")
+	}
+	if err := db.Sync(); err != nil {
+		return fmt.Errorf("gneiss: nosync epilogue data sync: %w", err)
+	}
+	if err := db.syncWALFile(); err != nil {
+		return fmt.Errorf("gneiss: nosync epilogue wal sync: %w", err)
+	}
+	if err := db.CheckpointWAL(); err != nil {
+		return fmt.Errorf("gneiss: nosync epilogue checkpoint: %w", err)
+	}
+	return nil
+}
+
+// syncWALFile fsyncs the WAL sidecar file. The WAL writer handle keeps its
+// file descriptor private and exposes no Sync, and CheckpointWAL only
+// syncs when it actually rewrites, so the epilogue syncs the sidecar
+// through a second descriptor opened write-only (an fsync flushes the file,
+// not the descriptor; Windows refuses Sync on a read-only handle). A nil
+// WAL (read-only handle) or a missing sidecar is a no-op success.
+func (db *DB) syncWALFile() error {
+	if db.wal == nil {
+		return nil
+	}
+	open := db.openFile
+	if open == nil {
+		open = os.OpenFile
+	}
+	f, err := open(db.walPath(), os.O_WRONLY, 0o600)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("gneiss: nosync epilogue wal open %s: %w", db.walPath(), err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("gneiss: nosync epilogue wal sync %s: %w", db.walPath(), err)
+	}
+	return nil
+}
+
+// BulkPutNoSync writes pairs into bucketName exactly like BulkPut (same
+// batching, same fail-closed per-batch semantics, same stats) but commits
+// the batches inside a WithNoSyncWindow: one bounded NoSync stretch plus
+// the mandatory epilogue A (data Sync + WAL sync + CheckpointWAL).
+//
+// Opt-in per call: plain BulkPut/Update/Batch never open the window, so
+// the steady path is untouched. The durability contract is the window's:
+// nil return means the epilogue ran and close/reopen observes every
+// reported key; a nil per-batch Commit inside the window alone means
+// nothing for kill -9 survival. The global NoSync flag is untouched.
+func (db *DB) BulkPutNoSync(bucketName []byte, pairs []BulkPair, batchSize int) (BulkReport, error) {
+	var report BulkReport
+	if db == nil {
+		return report, berrors.ErrDatabaseNotOpen
+	}
+	err := db.WithNoSyncWindow(func() error {
+		var bulkErr error
+		report, bulkErr = db.bulkPut(bucketName, pairs, batchSize, db.updateWindowed)
+		return bulkErr
+	})
+	if err != nil {
+		return report, err
 	}
 	return report, nil
 }
