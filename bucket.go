@@ -23,7 +23,11 @@ const (
 )
 
 // DefaultFillPercent is the percentage that split pages are filled.
-// This value can be changed by setting Bucket.FillPercent.
+// This value can be changed by setting Bucket.FillPercent. The default 0.5
+// is preserved: it stays best for random writes. For append-only bulk loads
+// (see DB.BulkPut), set Bucket.FillPercent to the 0.9/0.95 preset inside
+// each write transaction before the Puts; fuller pages split later, so the
+// load allocates fewer pages and the file grows less.
 const DefaultFillPercent = 0.5
 
 // noCopy may be added to structs which must not be copied after the first
@@ -59,6 +63,10 @@ type Bucket struct {
 	// Sets the threshold for filling nodes when they split. By default,
 	// the bucket will fill to 50% but it can be useful to increase this
 	// amount if you know that your write workloads are mostly append-only.
+	// Operable preset: set 0.9/0.95 per write transaction for append-only
+	// bulk loads (see DB.BulkPut) so pages split later and the file grows
+	// less; keep the 0.5 default for random writes. Out-of-range values
+	// clamp to [0.1, 1.0] at split time.
 	//
 	// This is non-persisted across transactions so it must be set in every Tx.
 	FillPercent float64

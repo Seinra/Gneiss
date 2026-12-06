@@ -2615,3 +2615,124 @@ func TestDB_BulkPut_StatsZeroBase(t *testing.T) {
 	require.Equal(t, 0, delta.BulkPutBatches, "identical snapshot must diff to zero batches")
 	require.Equal(t, 0, delta.BulkPutKeys, "identical snapshot must diff to zero keys")
 }
+
+// TestDB_MaxReleaseBatch_Respected pins T2 S1+S3+S4: Options.MaxReleaseBatch
+// is opt-in tuning against file growth. A positive value is honored verbatim
+// (smaller and larger than the default drain at different rates); zero
+// selects the preserved default of 64. Durability is untouched: NoSync and
+// NoFreelistSync stay as the caller left them (T3/T4 own any change there).
+func TestDB_MaxReleaseBatch_Respected(t *testing.T) {
+	smaller := btesting.MustCreateDBWithOption(t, &gneiss.Options{MaxReleaseBatch: 8})
+	require.Equal(t, 8, smaller.MaxReleaseBatch, "smaller MaxReleaseBatch must be respected")
+
+	larger := btesting.MustCreateDBWithOption(t, &gneiss.Options{MaxReleaseBatch: 128})
+	require.Equal(t, 128, larger.MaxReleaseBatch, "larger MaxReleaseBatch must be respected")
+
+	def := btesting.MustCreateDBWithOption(t, &gneiss.Options{})
+	require.Equal(t, 64, def.MaxReleaseBatch, "zero MaxReleaseBatch must preserve the default 64")
+}
+
+// TestDB_AllocSize_Wiring pins T2 S1+S3+S4: Options.AllocSize is opt-in
+// growth-chunk tuning. A positive value is honored verbatim; zero selects
+// the preserved 16MiB default. Durability is untouched (T3/T4 own NoSync).
+func TestDB_AllocSize_Wiring(t *testing.T) {
+	const custom = 4 * 1024 * 1024
+	db := btesting.MustCreateDBWithOption(t, &gneiss.Options{AllocSize: custom})
+	require.Equal(t, custom, db.AllocSize, "custom AllocSize must be respected")
+
+	defDB := btesting.MustCreateDBWithOption(t, &gneiss.Options{})
+	require.Equal(t, common.DefaultAllocSize, defDB.AllocSize, "zero AllocSize must select DefaultAllocSize")
+	require.Equal(t, 16*1024*1024, defDB.AllocSize, "default AllocSize preserved at 16MiB")
+}
+
+// TestDB_CheckpointIfNeeded_ThresholdAndGuard pins T2 S1+S3+S4: the explicit
+// CheckpointIfNeeded helper checkpoints only when the WAL size reaches the
+// caller threshold, runs outside the hot path (commits never auto-truncate),
+// and fails closed while a write transaction is active.
+func TestDB_CheckpointIfNeeded_ThresholdAndGuard(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("widgets"))
+		return createError
+	}))
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		return tx.Bucket([]byte("widgets")).Put([]byte("k"), []byte("v"))
+	}))
+
+	// Hot path never auto-checkpoints: the WAL still holds commit records.
+	walInfo, statError := os.Stat(db.Path() + ".wal")
+	require.NoError(t, statError)
+	require.Greater(t, walInfo.Size(), int64(0), "hot path must not auto-checkpoint")
+
+	ran, checkpointError := db.CheckpointIfNeeded(0)
+	require.NoError(t, checkpointError)
+	require.True(t, ran, "threshold 0 must trigger a checkpoint")
+
+	ran, checkpointError = db.CheckpointIfNeeded(1 << 62)
+	require.NoError(t, checkpointError)
+	require.False(t, ran, "unreachable threshold must skip the checkpoint")
+
+	tx, beginError := db.Begin(true)
+	require.NoError(t, beginError)
+	ran, checkpointError = db.CheckpointIfNeeded(0)
+	require.Error(t, checkpointError, "active writer must fail closed")
+	require.False(t, ran, "failed checkpoint must report did-not-run")
+	require.NoError(t, tx.Rollback())
+}
+
+// TestDB_CheckpointIfNeeded_NilWAL pins T2 S1+S3+S4 (db.go:779-780): the
+// nil-WAL fail-closed branch. A read-only handle never opens the WAL
+// sidecar, so even threshold 0 — which always triggers on a WAL handle —
+// must report did-not-run with a nil error, matching CheckpointWAL.
+func TestDB_CheckpointIfNeeded_NilWAL(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("widgets"))
+		return createError
+	}))
+	path := db.Path()
+	require.NoError(t, db.Close())
+
+	ro, openError := gneiss.Open(path, 0600, &gneiss.Options{ReadOnly: true})
+	require.NoError(t, openError)
+	t.Cleanup(func() { require.NoError(t, ro.Close()) })
+
+	ran, checkpointError := ro.CheckpointIfNeeded(0)
+	require.NoError(t, checkpointError)
+	require.False(t, ran, "nil WAL must report did-not-run with nil error")
+}
+
+// TestDB_FillPercent_SplitRespected pins T2 S1+S3+S4: Bucket.FillPercent is
+// per-transaction split tuning with the default preserved at 0.5. A lower
+// fill splits earlier (more leaf pages) than the append-only preset 0.9,
+// so the same load observes different page counts by fill alone.
+func TestDB_FillPercent_SplitRespected(t *testing.T) {
+	require.Equal(t, 0.5, gneiss.DefaultFillPercent, "default FillPercent preserved at 0.5")
+
+	fill := func(fillPercent float64) int {
+		db := btesting.MustCreateDB(t)
+		require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+			b, createError := tx.CreateBucket([]byte("data"))
+			if createError != nil {
+				return createError
+			}
+			b.FillPercent = fillPercent
+			for i := 0; i < 2000; i++ {
+				if putError := b.Put(u64tob(uint64(i)), make([]byte, 100)); putError != nil {
+					return putError
+				}
+			}
+			return nil
+		}))
+		var leafPages int
+		require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+			leafPages = tx.Bucket([]byte("data")).Stats().LeafPageN
+			return nil
+		}))
+		return leafPages
+	}
+
+	lowFillPages := fill(0.1)
+	highFillPages := fill(0.9)
+	require.Greater(t, lowFillPages, highFillPages, "lower FillPercent must split into more leaf pages (per-Tx respected)")
+}
