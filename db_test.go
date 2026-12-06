@@ -2795,7 +2795,7 @@ func TestDB_WithNoSyncWindow_RestoresOnFnError(t *testing.T) {
 
 	sentinel := errors.New("window fn boom")
 	windowError := db.WithNoSyncWindow(func() error {
-		require.True(t, db.NoSync, "inside the window sync must be off")
+		require.False(t, db.NoSync, "R4-001: the window no longer flips the global flag")
 		return sentinel
 	})
 	require.ErrorIs(t, windowError, sentinel)
@@ -2835,10 +2835,8 @@ func TestDB_WithNoSyncWindow_FailClosedActiveWriter(t *testing.T) {
 	}), "steady path must stay usable after the refused window")
 }
 
-// TestDB_WithNoSyncWindow_EpilogueFailClosed pins T4 S3 (fail-closed
-// epilogue): a writer opened inside the window function makes the
-// epilogue fail closed instead of syncing/checkpointing underneath it.
-// NoSync is still restored.
+// TestDB_WithNoSyncWindow_EpilogueFailClosed pins T4 S3 + R4-001: an inner
+// begin fails closed, so no overlapping writer ever reaches the epilogue.
 func TestDB_WithNoSyncWindow_EpilogueFailClosed(t *testing.T) {
 	db := btesting.MustCreateDB(t)
 	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
@@ -2846,18 +2844,12 @@ func TestDB_WithNoSyncWindow_EpilogueFailClosed(t *testing.T) {
 		return createError
 	}))
 
-	var leaked *gneiss.Tx
 	windowError := db.WithNoSyncWindow(func() error {
-		var beginError error
-		leaked, beginError = db.Begin(true)
-		require.NoError(t, beginError)
-		return nil
+		_, beginError := db.Begin(true)
+		return beginError
 	})
-	require.Error(t, windowError)
-	require.Contains(t, windowError.Error(), "active write transaction")
-	require.False(t, db.NoSync, "flag must restore even when the epilogue fails closed")
-	require.NotNil(t, leaked)
-	require.NoError(t, leaked.Rollback())
+	require.ErrorIs(t, windowError, gneiss.ErrNoSyncWindowActive)
+	require.False(t, db.NoSync, "flag untouched: the window never flips it")
 
 	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
 		return tx.Bucket([]byte("widgets")).Put(u64tob(1), []byte("one"))
@@ -2914,7 +2906,7 @@ func TestDB_WithNoSyncWindow_RestoresOnPanic(t *testing.T) {
 			require.NotNil(t, panicked, "window fn must propagate its panic")
 		}()
 		_ = db.WithNoSyncWindow(func() error {
-			require.True(t, db.NoSync, "inside the window sync must be off")
+			require.False(t, db.NoSync, "R4-001: the window no longer flips the global flag")
 			panic("window fn boom")
 		})
 	}()
@@ -2929,4 +2921,36 @@ func TestDB_WithNoSyncWindow_RestoresOnPanic(t *testing.T) {
 		require.Equal(t, []byte("one"), tx.Bucket([]byte("widgets")).Get(u64tob(1)))
 		return nil
 	}))
+}
+
+// TestDB_WithNoSyncWindow_SteadyWriterFailClosed pins R4-001 (T4 S1): a
+// steady Update racing an open window fails closed, never nil-silencioso.
+// Overlap is deterministic: the window signals open, then waits.
+func TestDB_WithNoSyncWindow_SteadyWriterFailClosed(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("widgets"))
+		return createError
+	}))
+
+	started, release := make(chan struct{}), make(chan struct{})
+	var windowDone sync.WaitGroup
+	windowDone.Add(1)
+	var windowErr error
+	go func() {
+		defer windowDone.Done()
+		windowErr = db.WithNoSyncWindow(func() error {
+			close(started)
+			<-release
+			return nil
+		})
+	}()
+	<-started
+	steadyErr := db.Update(func(tx *gneiss.Tx) error {
+		return tx.Bucket([]byte("widgets")).Put(u64tob(1), []byte("one"))
+	})
+	require.ErrorIs(t, steadyErr, gneiss.ErrNoSyncWindowActive)
+	close(release)
+	windowDone.Wait()
+	require.NoError(t, windowErr)
 }

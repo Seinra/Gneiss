@@ -35,6 +35,10 @@ type Tx struct {
 	stats          TxStats
 	commitHandlers []func()
 
+	// noSyncWindowed marks a window-owned tx (R4-001), the only writer let
+	// through while a window is open.
+	noSyncWindowed bool
+
 	// R2 MVCC piece 1 (T4): snapshot of the mapping this read transaction
 	// observes. Pinned in db.mmapLive from beginTx until removeTx; the
 	// writer ignores these fields and always uses the current mapping.
@@ -667,8 +671,11 @@ func (tx *Tx) writeMeta() error {
 	// meta+fsync. NoSync governs both files: when set, neither fsyncs.
 	// DB.NoSync is mutable after Open, so refresh the WAL sync flag from
 	// it before every commit (all commits run under the writer lock).
+	// R4-001: a window-owned commit skips both fsyncs only while its
+	// window is open; any other commit syncs (global NoSync aside).
+	skipSync := tx.db.NoSync || (tx.noSyncWindowed && tx.db.noSyncWindow.Load())
 	if tx.db.wal != nil {
-		tx.db.wal.SetDoSync(!tx.db.NoSync || common.IgnoreNoSync)
+		tx.db.wal.SetDoSync(!skipSync || common.IgnoreNoSync)
 		if err := tx.db.wal.Commit(uint64(tx.meta.Txid()), buf); err != nil {
 			lg.Errorf("wal commit failed, txid: %d: %v", tx.meta.Txid(), err)
 			return err
@@ -683,7 +690,7 @@ func (tx *Tx) writeMeta() error {
 		return err
 	}
 	tx.db.metalock.Unlock()
-	if !tx.db.NoSync || common.IgnoreNoSync {
+	if !skipSync || common.IgnoreNoSync {
 		// gofail: var beforeSyncMetaPage struct{}
 		if err := fdatasync(tx.db); err != nil {
 			lg.Errorf("[GOOS: %s, GOARCH: %s] fdatasync failed: %v", runtime.GOOS, runtime.GOARCH, err)
