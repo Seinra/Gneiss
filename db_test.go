@@ -2702,6 +2702,154 @@ func TestDB_CheckpointIfNeeded_NilWAL(t *testing.T) {
 	require.False(t, ran, "nil WAL must report did-not-run with nil error")
 }
 
+// TestDB_CheckpointIfNeeded_RacingReaderWaits pins R3-001 (T5 S1+S3+S4):
+// the active-writer check and the truncate must run under one exclusion
+// with no window between them. A racing access that starts while
+// CheckpointIfNeeded is inside its truncate must never run concurrently
+// with it: it either fails closed or waits until the checkpoint
+// finishes.
+//
+// The pin races a reader, not a writer, on purpose. A racing writer
+// self-serializes on the WAL writer mutex (beginRWTx blocks in
+// MarkSafeUpTo until the in-flight Truncate releases it), so
+// writer-vs-truncate concurrency is not observable black-box. A racing
+// reader, instead, takes only metalock: on the pre-fix code metalock is
+// free during the truncate, so the reader runs concurrently with it
+// (RED); with the exclusion the reader waits until the checkpoint
+// finishes (GREEN). The writer fail-closed half stays pinned by the
+// single-threaded guard tests.
+//
+// Placement inside the window is deterministic: the test grows a WAL
+// whose kept tip is large enough that Truncate keeps its tmp sidecar for
+// milliseconds, polls for that sidecar (which exists only mid-truncate),
+// and only then starts the racing reader. The verdict races two events
+// with no timestamps: if the reader returns while the sidecar is still
+// present, it ran concurrently with the truncate (RED, R3-001); once the
+// sidecar is gone while the reader is still pending, the checkpoint
+// excluded it. The large kept tip is the last commit of every round, so
+// the tmp rewrite always has megabytes to persist and the sidecar
+// outlives the race.
+func TestDB_CheckpointIfNeeded_RacingReaderWaits(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, createError := tx.CreateBucket([]byte("racing"))
+		return createError
+	}))
+
+	const (
+		roundsPerTest   = 6
+		smallValueBytes = 512 * 1024
+		tipValueBytes   = 4 * 1024 * 1024
+		pollInterval    = 200 * time.Microsecond
+		decisionTimeout = 120 * time.Second
+	)
+	walTmpPath := db.Path() + ".wal.tmp"
+	truncateSidecarPresent := func() bool {
+		_, statError := os.Stat(walTmpPath)
+		return statError == nil
+	}
+
+	for round := 0; round < roundsPerTest; round++ {
+		smallKey := []byte(fmt.Sprintf("racing-small-%02d", round))
+		smallValue := bytes.Repeat([]byte{byte(round)}, smallValueBytes)
+		require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+			return tx.Bucket([]byte("racing")).Put(smallKey, smallValue)
+		}))
+		tipKey := []byte(fmt.Sprintf("racing-tip-%02d", round))
+		tipValue := bytes.Repeat([]byte{byte(round + 1)}, tipValueBytes)
+		require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+			return tx.Bucket([]byte("racing")).Put(tipKey, tipValue)
+		}))
+
+		type checkpointOutcome struct {
+			ranCheckpoint bool
+			checkpointErr error
+		}
+		checkpointDone := make(chan checkpointOutcome, 1)
+		go func() {
+			ranCheckpoint, checkpointErr := db.CheckpointIfNeeded(0)
+			checkpointDone <- checkpointOutcome{ranCheckpoint, checkpointErr}
+		}()
+
+		sightingStart := time.Now()
+		sightedTruncate := false
+		sightingSettled := false
+		for !sightingSettled {
+			if time.Since(sightingStart) > decisionTimeout {
+				t.Fatalf("round %d: checkpoint settled neither into truncate nor done within %v", round, decisionTimeout)
+			}
+			select {
+			case outcome := <-checkpointDone:
+				require.NoError(t, outcome.checkpointErr, "round %d: checkpoint must succeed", round)
+				sightingSettled = true
+			default:
+				if truncateSidecarPresent() {
+					sightedTruncate = true
+					sightingSettled = true
+				} else {
+					time.Sleep(pollInterval)
+				}
+			}
+		}
+		require.True(t, sightedTruncate, "round %d: checkpoint finished without an observable truncate sidecar; grow a larger WAL", round)
+
+		type readerOutcome struct {
+			readerErr error
+		}
+		readerDone := make(chan readerOutcome, 1)
+		go func() {
+			readerDone <- readerOutcome{db.View(func(tx *gneiss.Tx) error { return nil })}
+		}()
+
+		decisionDeadline := time.Now().Add(decisionTimeout)
+		joinSuccessfulRound := func(outcome readerOutcome) {
+			require.NoError(t, outcome.readerErr, "round %d: racing reader must succeed (waiting counts)", round)
+			checkpointOutcome := <-checkpointDone
+			require.NoError(t, checkpointOutcome.checkpointErr, "round %d: checkpoint must succeed", round)
+			require.True(t, checkpointOutcome.ranCheckpoint, "round %d: threshold 0 must trigger the checkpoint", round)
+		}
+		for {
+			if time.Now().After(decisionDeadline) {
+				t.Fatalf("round %d: checkpoint and racing reader did not settle within %v", round, decisionTimeout)
+			}
+			select {
+			case outcome := <-readerDone:
+				if truncateSidecarPresent() {
+					require.NoError(t, outcome.readerErr, "round %d: racing reader must succeed", round)
+					<-checkpointDone
+					t.Fatalf("round %d: racing reader ran while the checkpoint truncate sidecar still exists; truncate ran without exclusion (R3-001)", round)
+				}
+				joinSuccessfulRound(outcome)
+				goto roundDone
+			default:
+				if !truncateSidecarPresent() {
+					select {
+					case outcome := <-readerDone:
+						joinSuccessfulRound(outcome)
+					case <-time.After(decisionTimeout):
+						t.Fatalf("round %d: racing reader never returned after the checkpoint finished", round)
+					}
+					goto roundDone
+				}
+				time.Sleep(pollInterval)
+			}
+		}
+	roundDone:
+	}
+
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		keyCount := 0
+		cursor := tx.Bucket([]byte("racing")).Cursor()
+		for firstKey, _ := cursor.First(); firstKey != nil; firstKey, _ = cursor.Next() {
+			keyCount++
+		}
+		if keyCount != roundsPerTest*2 {
+			return fmt.Errorf("racing bucket holds %d keys, want %d", keyCount, roundsPerTest*2)
+		}
+		return nil
+	}), "all racing keys must survive the checkpointed rounds")
+}
+
 // TestDB_FillPercent_SplitRespected pins T2 S1+S3+S4: Bucket.FillPercent is
 // per-transaction split tuning with the default preserved at 0.5. A lower
 // fill splits earlier (more leaf pages) than the append-only preset 0.9,

@@ -486,21 +486,24 @@ func TestR1WAL_CheckpointKeepsPostMarkTail(t *testing.T) {
 }
 
 // TestR1WAL_CheckpointConcurrentBarrier pins R3-003: concurrent
-// CheckpointWAL calls on one idle handle are supported (snapshot under
-// metalock, truncate on the leaf writer mutex, never the writer lock). All
-// checkpointers must succeed, and exactly the post-mark tail must remain:
-// concurrent truncates serialize on the writer mutex without losing durable
-// data.
+// CheckpointWAL calls on one idle handle are supported (active-writer
+// check and truncate run under metalock in a single section, never the
+// writer lock — R3-001). All checkpointers must succeed, and exactly
+// the post-mark tail must remain: concurrent truncates serialize on the
+// checkpoint exclusion without losing durable data.
 //
 // Honest scope: the barrier covers checkpoint-vs-checkpoint only. A
 // checkpoint overlapping a closing writer is metalock-serialized on both
 // sides (tx.close clears db.rwtx under metalock, same rwlock->metalock
-// order as beginRWTx), so -race stays clean; no dedicated overlap pin
-// exists, and the outcome (fail-closed or serialized truncate) is already
-// covered by the guard and ordering tests. The active-writer decision
-// itself stays single-threaded (TestR1WAL_CheckpointRejectsActiveWriter), ordering is
-// pinned by TestR1WAL_CheckpointKeepsPostMarkTail, and the allowed lock
-// order (metalock -> writer.mutex, never rwlock) is documented on
+// order as beginRWTx), so -race stays clean; the dedicated overlap pin
+// is TestDB_CheckpointIfNeeded_RacingReaderWaits (db_test.go, R3-001),
+// which proves a racing reader either fails closed or waits until the
+// truncate finishes, and the outcome (fail-closed or serialized
+// truncate) is already covered by the guard and ordering tests. The
+// active-writer decision itself stays single-threaded
+// (TestR1WAL_CheckpointRejectsActiveWriter), ordering is pinned by
+// TestR1WAL_CheckpointKeepsPostMarkTail, and the exclusion (metalock
+// held across check + truncate, never rwlock) is documented on
 // CheckpointWAL.
 func TestR1WAL_CheckpointConcurrentBarrier(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "barrier.db")
