@@ -1499,6 +1499,89 @@ func (db *DB) Batch(fn func(*Tx) error) error {
 	return err
 }
 
+// BulkPair is one key/value insertion for DB.BulkPut (T1 sequential
+// bulk path, S1+S2). Keys and values follow the same rules as
+// Bucket.Put: blank keys and oversized keys/values fail the batch.
+type BulkPair struct {
+	Key   []byte
+	Value []byte
+}
+
+// BulkReport counts the batches and keys a DB.BulkPut call committed.
+// On error it describes the durable prefix: batches before the failing
+// one are committed, the failing batch is rolled back, later pairs are
+// never attempted.
+type BulkReport struct {
+	CommittedBatches int
+	CommittedKeys    int
+}
+
+// BulkPut writes pairs into bucketName in sequential batches of at most
+// batchSize keys, committing one read-write transaction per batch (T1,
+// S1+S2+S4). A sequential caller issuing one Update per row pays one
+// commit per row (spill + data+WAL double write + 2 fsyncs + full
+// freelist per commit); BulkPut pays one commit per batchSize rows, so
+// throughput and bytes-to-OS scale with the batch count, not the row
+// count. Unlike Batch, it needs no concurrent callers: a single
+// sequential bursty loader amortizes the same way, which also lowers
+// steady-state p99 by shrinking per-write commit work.
+//
+// Fail-closed: the bucket must already exist (missing bucket returns
+// ErrBucketNotFound before writing anything); a Put failure rolls back
+// its batch and aborts with the durable prefix in the returned report.
+// Durability is unchanged: every batch commits through Update/Commit,
+// so DB.NoSync governs BulkPut exactly as it governs Update (T4 owns
+// any NoSync change, not this path).
+//
+// A non-positive batchSize selects DefaultBulkBatchSize. An empty pairs
+// slice is a no-op returning a zero report and nil error.
+func (db *DB) BulkPut(bucketName []byte, pairs []BulkPair, batchSize int) (BulkReport, error) {
+	var report BulkReport
+	if db == nil {
+		return report, berrors.ErrDatabaseNotOpen
+	}
+	if len(bucketName) == 0 {
+		return report, berrors.ErrBucketNameRequired
+	}
+	if len(pairs) == 0 {
+		return report, nil
+	}
+	if batchSize <= 0 {
+		batchSize = common.DefaultBulkBatchSize
+	}
+	for start := 0; start < len(pairs); start += batchSize {
+		end := start + batchSize
+		if end > len(pairs) {
+			end = len(pairs)
+		}
+		chunk := pairs[start:end]
+		commitError := db.Update(func(tx *Tx) error {
+			bucket := tx.Bucket(bucketName)
+			if bucket == nil {
+				return berrors.ErrBucketNotFound
+			}
+			for _, pair := range chunk {
+				if putError := bucket.Put(pair.Key, pair.Value); putError != nil {
+					return putError
+				}
+			}
+			return nil
+		})
+		if commitError != nil {
+			return report, fmt.Errorf("gneiss: bulk put batch %d failed: %w", report.CommittedBatches, commitError)
+		}
+		report.CommittedBatches++
+		report.CommittedKeys += len(chunk)
+		if db.stats != nil {
+			db.statlock.Lock()
+			db.stats.BulkPutBatches++
+			db.stats.BulkPutKeys += len(chunk)
+			db.statlock.Unlock()
+		}
+	}
+	return report, nil
+}
+
 type call struct {
 	fn  func(*Tx) error
 	err chan<- error
@@ -2108,6 +2191,12 @@ type Stats struct {
 	// Transaction stats
 	TxN     int // total number of started read transactions
 	OpenTxN int // number of currently open read transactions
+
+	// Bulk-load stats (T1 sequential bulk path, S1+S2+S4 observability).
+	// Cumulative counters, only updated by successful BulkPut batches;
+	// use Sub to diff two snapshots around a bulk load.
+	BulkPutBatches int // total number of committed BulkPut batches
+	BulkPutKeys    int // total number of committed BulkPut keys
 }
 
 // Sub calculates and returns the difference between two sets of database stats.
@@ -2124,6 +2213,8 @@ func (s *Stats) Sub(other *Stats) Stats {
 	diff.FreelistInuse = s.FreelistInuse
 	diff.TxN = s.TxN - other.TxN
 	diff.TxStats = s.TxStats.Sub(&other.TxStats)
+	diff.BulkPutBatches = s.BulkPutBatches - other.BulkPutBatches
+	diff.BulkPutKeys = s.BulkPutKeys - other.BulkPutKeys
 	return diff
 }
 
