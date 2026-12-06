@@ -103,14 +103,20 @@ type DB struct {
 	MaxBatchDelay time.Duration
 
 	// MaxReleaseBatch caps how many pending txids a single ReleasePendingPages
-	// call sweeps (R2 GC-A knob). Default value is copied from
-	// DefaultMaxReleaseBatch in Open. A positive value sets the cap;
-	// a negative value disables batching (legacy: release everything eligible).
+	// call sweeps (R2 GC-A knob, opt-in tuning against file growth). Default
+	// value is copied from DefaultMaxReleaseBatch in Open (64, preserved).
+	// A positive value sets the cap; 0 selects the default; a negative value
+	// disables batching (legacy: release everything eligible). Durability is
+	// untouched: NoSync and NoFreelistSync stay as the caller left them.
 	MaxReleaseBatch int
 
 	// AllocSize is the amount of space allocated when the database
-	// needs to create new pages. This is done to amortize the cost
-	// of truncate() and fsync() when growing the data file.
+	// needs to create new pages (opt-in growth-chunk tuning). This is done
+	// to amortize the cost of truncate() and fsync() when growing the data
+	// file. Larger chunks mean fewer grow syscalls on bursty loads at the
+	// cost of a larger file; smaller chunks keep the file tighter with more
+	// frequent grows. The default is copied from DefaultAllocSize in Open
+	// (16MiB, preserved). Durability is untouched.
 	AllocSize int
 
 	// MaxSize is the maximum size (in bytes) allowed for the data file.
@@ -239,7 +245,10 @@ func Open(path string, mode os.FileMode, options *Options) (db *DB, err error) {
 	// Set default values for later DB operations.
 	db.MaxBatchSize = common.DefaultMaxBatchSize
 	db.MaxBatchDelay = common.DefaultMaxBatchDelay
-	db.AllocSize = common.DefaultAllocSize
+	db.AllocSize = options.AllocSize
+	if db.AllocSize <= 0 {
+		db.AllocSize = common.DefaultAllocSize
+	}
 	db.MaxReleaseBatch = options.MaxReleaseBatch
 	if db.MaxReleaseBatch == 0 {
 		db.MaxReleaseBatch = fl.DefaultMaxReleaseBatch
@@ -741,6 +750,52 @@ func (db *DB) CheckpointWAL() error {
 	// Tx.writeMeta before every WAL Commit).
 	db.wal.SetDoSync(!db.NoSync || common.IgnoreNoSync)
 	return db.wal.Truncate(safeUpTo)
+}
+
+// CheckpointIfNeeded is the explicit opt-in checkpoint helper for WAL-size
+// tuning (T2, S1+S3+S4). It checks the WAL size against the caller-chosen
+// threshold in bytes via Size/NeedsCheckpoint and truncates up to the last
+// passively marked safe point only when the threshold is reached. It never
+// runs on the hot path: commits, beginRWTx and BulkPut never call it, so a
+// bursty loader pays no checkpoint work per commit and a steady writer
+// controls p99 by choosing when to call it (production guidance: 256MiB by
+// default, with a per-workload threshold; pin tiny values in tests, never
+// real GiBs).
+//
+// Fail-closed: with a nil WAL handle (read-only or never-opened sidecar) it
+// reports did-not-run and nil error, matching CheckpointWAL; with an active
+// write transaction it returns an error and runs nothing, so a checkpoint
+// racing a writer or a VacuumInPlace probe transaction cannot truncate
+// underneath it. A threshold of 0 always triggers (size >= 0).
+//
+// It reports whether it checkpointed: true means CheckpointWAL ran
+// successfully, false means the threshold was not reached (or there was no
+// WAL to checkpoint). Any Size/NeedsCheckpoint/Truncate error is returned
+// with false. Concurrent CheckpointIfNeeded on one idle handle is supported
+// exactly like concurrent CheckpointWAL (snapshot under metalock, truncate
+// on the leaf writer mutex, never the writer lock). Durability is unchanged:
+// NoSync still governs both files (T4 owns any NoSync change, not this path).
+func (db *DB) CheckpointIfNeeded(threshold uint64) (bool, error) {
+	if db.wal == nil {
+		return false, nil
+	}
+	db.metalock.Lock()
+	if db.rwtx != nil {
+		db.metalock.Unlock()
+		return false, fmt.Errorf("wal checkpoint: active write transaction")
+	}
+	db.metalock.Unlock()
+	needs, err := db.wal.NeedsCheckpoint(threshold)
+	if err != nil {
+		return false, err
+	}
+	if !needs {
+		return false, nil
+	}
+	if err := db.CheckpointWAL(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (db *DB) fileSize() (int, error) {
@@ -1531,7 +1586,12 @@ type BulkReport struct {
 // its batch and aborts with the durable prefix in the returned report.
 // Durability is unchanged: every batch commits through Update/Commit,
 // so DB.NoSync governs BulkPut exactly as it governs Update (T4 owns
-// any NoSync change, not this path).
+// any NoSync change, not this path). For append-only bulk loads, set
+// Bucket.FillPercent to the 0.9/0.95 preset inside each write transaction
+// before the Puts: fuller pages split later, so the load allocates fewer
+// pages and the file grows less (steady-state reads pay no penalty; the
+// default 0.5 stays best for random writes). FillPercent is per-Tx and
+// non-persisted, so every bulk transaction must set it again.
 //
 // A non-positive batchSize selects DefaultBulkBatchSize. An empty pairs
 // slice is a no-op returning a zero report and nil error.
@@ -2140,9 +2200,18 @@ type Options struct {
 	Mlock bool
 
 	// MaxReleaseBatch caps how many pending txids a single ReleasePendingPages
-	// call sweeps (R2 GC-A knob). 0 selects DefaultMaxReleaseBatch;
-	// a positive value sets it; a negative value disables batching.
+	// call sweeps (R2 GC-A knob, opt-in tuning against file growth).
+	// 0 selects DefaultMaxReleaseBatch (64, preserved); a positive value
+	// sets it; a negative value disables batching. Durability is untouched.
 	MaxReleaseBatch int
+
+	// AllocSize is the growth chunk in bytes allocated when the database
+	// needs new pages (opt-in tuning). 0 or negative selects
+	// DefaultAllocSize (16MiB, preserved); a positive value sets the chunk
+	// verbatim. Larger chunks amortize truncate/fsync on bursty loads with
+	// a larger file; smaller chunks keep the file tighter. Durability is
+	// untouched: NoSync and NoFreelistSync stay as the caller left them.
+	AllocSize int
 
 	// Logger is the logger used for gneiss.
 	Logger Logger
@@ -2162,8 +2231,8 @@ func (o *Options) String() string {
 		return "{}"
 	}
 
-	return fmt.Sprintf("{Timeout: %s, NoGrowSync: %t, NoFreelistSync: %t, PreLoadFreelist: %t, ReadOnly: %t, MmapFlags: %x, InitialMmapSize: %d, PageSize: %d, MaxSize: %d, NoSync: %t, OpenFile: %p, Mlock: %t, MaxReleaseBatch: %d, Logger: %p, NoStatistics: %t}",
-		o.Timeout, o.NoGrowSync, o.NoFreelistSync, o.PreLoadFreelist, o.ReadOnly, o.MmapFlags, o.InitialMmapSize, o.PageSize, o.MaxSize, o.NoSync, o.OpenFile, o.Mlock, o.MaxReleaseBatch, o.Logger, o.NoStatistics)
+	return fmt.Sprintf("{Timeout: %s, NoGrowSync: %t, NoFreelistSync: %t, PreLoadFreelist: %t, ReadOnly: %t, MmapFlags: %x, InitialMmapSize: %d, PageSize: %d, MaxSize: %d, NoSync: %t, OpenFile: %p, Mlock: %t, MaxReleaseBatch: %d, AllocSize: %d, Logger: %p, NoStatistics: %t}",
+		o.Timeout, o.NoGrowSync, o.NoFreelistSync, o.PreLoadFreelist, o.ReadOnly, o.MmapFlags, o.InitialMmapSize, o.PageSize, o.MaxSize, o.NoSync, o.OpenFile, o.Mlock, o.MaxReleaseBatch, o.AllocSize, o.Logger, o.NoStatistics)
 
 }
 

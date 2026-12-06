@@ -33,7 +33,10 @@ const (
 	// S1+S2+S4). One commit per batch amortizes spill, the data+WAL
 	// double write, both fsyncs, and the full-freelist write.
 	DefaultBulkBatchSize int = 500
-	DefaultAllocSize         = 16 * 1024 * 1024
+	// DefaultAllocSize is the growth chunk Options.AllocSize selects when it
+	// is non-positive (T2 opt-in tuning, S1+S3+S4). The 16MiB default is
+	// preserved; a positive AllocSize overrides it verbatim.
+	DefaultAllocSize = 16 * 1024 * 1024
 )
 
 // DefaultPageSize is the default page size for db which is set to the OS page size.
