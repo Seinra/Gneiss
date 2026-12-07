@@ -21,12 +21,17 @@ message: "NoSync is deprecated: new enablings are blocked."
 note: >-
   Use WithNoSyncWindow/BulkPutNoSync for one bulk load,
   or extend the allowlist in this rule.
+# NOTE (conservative by design): $V is unconstrained, so even an explicit
+# `NoSync: false` matches. Dead literals should be deleted, not matched
+# around; any other match must go through the allowlist below.
+# Cobertura verificada empiricamente en ast-grep 0.51.3 (los `$$$` no son
+# cero-o-mas puros): trailing-anchored cubre exacto/trailing, both-sides
+# cubre leading/medio. Set minimo que cubre las 5 formas + `false` explicito
+# (conservador por diseno: ver NOTA arriba).
 rule:
   any:
     - pattern: '$X.NoSync = $V'
-    - pattern: '$T{NoSync: $V}'
     - pattern: '$T{$$$, NoSync: $V}'
-    - pattern: '$T{NoSync: $V, $$$}'
     - pattern: '$T{$$$, NoSync: $V, $$$}'
 ignores:
   - db.go
