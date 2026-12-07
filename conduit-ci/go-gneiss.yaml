@@ -4,6 +4,14 @@ commands:
   # probe via version, no env (env miente sin GOPATH)
   - command: "go version"
     backend: exec
+  # guard NoSync (H3): habilitaciones nuevas fuera
+  # de la allowlist fallan en rojo.
+  # Regla rules/nosync-guard.yml
+  # (severity error => ast-grep sale 1).
+  # Allowlist: db.go (implementacion), tests que lo pinean a proposito,
+  # CLIs con flag --no-sync opt-in explicito.
+  - command: "ast-grep scan"
+    backend: exec
   # suite: paridad make test, -count=1 anti-cache (backend unico hashmap)
   - command: BBOLT_VERIFY=all
       go test -count=1 -timeout 30m . ./internal/... ./cmd/gneiss/...
