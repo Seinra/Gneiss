@@ -1,0 +1,37 @@
+---
+# H3 NoSync guard: block NEW enablings of the deprecated global NoSync flag.
+#
+# Why: global NoSync leaves every commit that returns nil losable on process
+# kill or power loss, with no bounded window and no final sync. New code must
+# use the bounded path instead (WithNoSyncWindow / BulkPutNoSync), which skips
+# fsync only inside one call and then syncs before returning nil.
+#
+# Allowlist (intended uses only, each pinned by tests or an explicit opt-in):
+# - db.go: the implementation itself (Open honors Options.NoSync).
+# - db_test.go, tx_r1_wal_test.go: existing tests that pin NoSync behavior.
+# - cmd/gneiss/command/command_bench|compact|import_sqlite.go: CLIs whose
+#   --no-sync flag is an explicit operator opt-in (disposable/re-runnable data,
+#   verify still runs).
+# Anything else enabling NoSync fails `ast-grep scan`
+# (severity error => exit 1).
+id: nosync-guard
+language: Go
+severity: error
+message: "NoSync is deprecated: new enablings are blocked."
+note: >-
+  Use WithNoSyncWindow/BulkPutNoSync for one bulk load,
+  or extend the allowlist in this rule.
+rule:
+  any:
+    - pattern: '$X.NoSync = $V'
+    - pattern: '$T{NoSync: $V}'
+    - pattern: '$T{$$$, NoSync: $V}'
+    - pattern: '$T{NoSync: $V, $$$}'
+    - pattern: '$T{$$$, NoSync: $V, $$$}'
+ignores:
+  - db.go
+  - db_test.go
+  - tx_r1_wal_test.go
+  - cmd/gneiss/command/command_bench.go
+  - cmd/gneiss/command/command_compact.go
+  - cmd/gneiss/command/command_import_sqlite.go

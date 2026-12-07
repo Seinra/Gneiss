@@ -41,11 +41,21 @@ type DB struct {
 	// debugging purposes.
 	StrictMode bool
 
-	// Setting the NoSync flag will cause the database to skip fsync()
-	// calls after each commit. This can be useful when bulk loading data
-	// into a database and you can restart the bulk load in the event of
-	// a system failure or database corruption. Do not set this flag for
+	// NoSync skips fsync after every commit. Do not set this flag for
 	// normal use.
+	//
+	// Warning: with NoSync on, every commit that returns nil can still be
+	// lost on process kill or power loss. There is no bounded window, no
+	// final sync, and no recovery promise for any of them: a reopen only
+	// promises the prefix that was already durable before NoSync was on,
+	// plus whatever the OS happened to flush. Only use it when you can
+	// redo the whole load from scratch after a crash or corruption.
+	//
+	// If you want speed for one bulk load, keep NoSync off and use the
+	// bounded path instead: WithNoSyncWindow or BulkPutNoSync. Those skip
+	// fsync only inside one call and then sync the data file, sync the
+	// WAL file, and checkpoint before returning nil, so a nil return means
+	// a reopen observes everything that call committed.
 	//
 	// If the package global IgnoreNoSync constant is true, this value is
 	// ignored.  See the comment on that constant for more details.
@@ -1638,7 +1648,11 @@ type BulkReport struct {
 // its batch and aborts with the durable prefix in the returned report.
 // Durability is unchanged: every batch commits through Update/Commit,
 // so DB.NoSync governs BulkPut exactly as it governs Update (T4 owns
-// any NoSync change, not this path). For append-only bulk loads, set
+// any NoSync change, not this path). That means with global NoSync on,
+// every batch this call reports as committed can still be lost on
+// process kill or power loss, with no final sync. For a fast bulk load
+// that stays durable, keep NoSync off and use BulkPutNoSync instead.
+// For append-only bulk loads, set
 // Bucket.FillPercent to the AppendOnlyFillPercent preset inside each write
 // transaction before the Puts (see bucket.go for when to prefer the denser
 // option): fuller pages split later, so the load allocates fewer pages and
@@ -1722,6 +1736,12 @@ var ErrNoSyncWindowActive = errors.New("gneiss: nosync window active")
 // A reopen after a nil return observes everything fn committed; anything
 // less than that (kill -9 mid-window, fn error, epilogue error) promises
 // nothing beyond the pre-window prefix.
+//
+// Contrast with global NoSync: the global flag skips fsync on every commit
+// with no window, no final sync, and no recovery promise, so every commit
+// it reports as ok can be lost on process kill or power loss. This window
+// is the honest path for speed: it skips fsync only inside this one call
+// and then syncs before returning nil.
 //
 // Fail-closed: with a write transaction active the window never opens and
 // fn never runs (error citing the active write transaction, flag
@@ -1829,6 +1849,11 @@ func (db *DB) syncWALFile() error {
 // nil return means the epilogue ran and close/reopen observes every
 // reported key; a nil per-batch Commit inside the window alone means
 // nothing for kill -9 survival. The global NoSync flag is untouched.
+//
+// Contrast with global NoSync: the global flag leaves every ok commit
+// losable on process kill or power loss, with no window and no final sync.
+// Prefer this opt-in call over flipping the global flag: it is fast only
+// inside this call and durable once it returns nil.
 func (db *DB) BulkPutNoSync(bucketName []byte, pairs []BulkPair, batchSize int) (BulkReport, error) {
 	var report BulkReport
 	if db == nil {
@@ -2391,6 +2416,14 @@ type Options struct {
 	// NoSync sets the initial value of DB.NoSync. Normally this can just be
 	// set directly on the DB itself when returned from Open(), but this option
 	// is useful in APIs which expose Options but not the underlying DB.
+	//
+	// Deprecated: global NoSync leaves every commit that returns nil losable
+	// on process kill or power loss, with no bounded window and no final
+	// sync. For one bulk load, keep NoSync off and use WithNoSyncWindow or
+	// BulkPutNoSync instead: they skip fsync only inside one call and then
+	// sync before returning nil, so a nil return means a reopen observes
+	// everything committed. This option is kept for backward compatibility
+	// and is still honored; there is no removal and no runtime refusal.
 	NoSync bool
 
 	// OpenFile is used to open files. It defaults to os.OpenFile. This option

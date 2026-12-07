@@ -1,0 +1,4 @@
+# ast-grep project config. Rules live in rules/ (see rules/nosync-guard.yml);
+# `ast-grep scan` from the repo root loads them and fails on error-level hits.
+ruleDirs:
+  - rules
