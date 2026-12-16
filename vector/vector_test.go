@@ -408,3 +408,54 @@ func TestVectorFileBackedKeys(t *testing.T) {
 		t.Fatal("reloaded signer does not verify")
 	}
 }
+
+// T6 fix R3-001: sequential Pins mint independent handles. Releasing each
+// exactly once must not panic; double Release of the SAME handle still
+// fails closed with a panic.
+func TestVectorDoublePinIndependentRelease(t *testing.T) {
+	dir := t.TempDir()
+	st, err := vector.Open(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Rebuild([]vector.Vector{
+		{ID: "chunk-a", Values: []float32{1, 0}},
+		{ID: "chunk-ok", Values: []float32{0, 1}},
+	}, vector.SourceInfo{SourceTxID: "tx-1"}); err != nil {
+		t.Fatal(err)
+	}
+	a := st.Pin()
+	b := st.Pin()
+	if a == b {
+		t.Fatal("Pin returned shared handle; want independent handles")
+	}
+	if _, err := a.Search([]float32{1, 0}, 5); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Search([]float32{0, 1}, 5); err != nil {
+		t.Fatal(err)
+	}
+	a.Release()
+	b.Release() // must not panic: independent handles
+}
+
+func TestVectorSameHandleDoubleReleasePanics(t *testing.T) {
+	dir := t.TempDir()
+	st, err := vector.Open(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Rebuild([]vector.Vector{
+		{ID: "chunk-a", Values: []float32{1, 0}},
+	}, vector.SourceInfo{SourceTxID: "tx-1"}); err != nil {
+		t.Fatal(err)
+	}
+	snap := st.Pin()
+	snap.Release()
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected panic on double Release of same handle")
+		}
+	}()
+	snap.Release()
+}

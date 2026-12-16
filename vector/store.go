@@ -93,7 +93,7 @@ type Store struct {
 	active   *Snapshot
 	manifest Manifest
 	rejected []Rejected
-	refs     map[*Snapshot]int
+	refs     map[int]int // generation -> live Pin handles; Pin mints a fresh handle per call
 	pins     int
 }
 
@@ -111,7 +111,7 @@ func Open(dir string, signer Signer) (*Store, error) {
 	for _, f := range left {
 		_ = os.Remove(f)
 	}
-	s := &Store{dir: dir, signer: signer, refs: make(map[*Snapshot]int)}
+	s := &Store{dir: dir, signer: signer, refs: make(map[int]int)}
 	raw, err := os.ReadFile(pointerPath(dir))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -169,21 +169,24 @@ func (s *Store) Rejected() []Rejected {
 	return append([]Rejected(nil), s.rejected...)
 }
 
-// Pin pins the active generation for reading across swaps.
+// Pin pins the active generation for reading across swaps. Each call
+// mints a fresh handle sharing the generation's vectors, so sequential
+// Pins release independently; double Release of the SAME handle panics.
 func (s *Store) Pin() *Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.refs[s.active]++
+	snap := *s.active
+	s.refs[snap.gen]++
 	s.pins++
-	return s.active
+	return &snap
 }
 
 func (s *Store) unpinLocked(snap *Snapshot) {
-	if n, ok := s.refs[snap]; ok {
+	if n, ok := s.refs[snap.gen]; ok {
 		if n <= 1 {
-			delete(s.refs, snap)
+			delete(s.refs, snap.gen)
 		} else {
-			s.refs[snap] = n - 1
+			s.refs[snap.gen] = n - 1
 		}
 	}
 }
