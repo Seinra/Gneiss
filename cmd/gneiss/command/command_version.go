@@ -28,7 +28,7 @@ func newVersionCommand() *cobra.Command {
 		Short: "print the current version of Gneiss",
 		Long:  "print the current version of Gneiss",
 		Run: func(cmd *cobra.Command, args []string) {
-			fmt.Print(versionOutput())
+			cmd.Print(versionOutput())
 		},
 	}
 

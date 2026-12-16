@@ -26,6 +26,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"iter"
+	"sync"
 	"time"
 
 	berrors "github.com/Seinra/gneiss/v2/errors"
@@ -33,9 +34,76 @@ import (
 
 // TTLNow is the clock for TTL writes (PutWithTTL deadline) and passive
 // reads (GetLive, SeekLivePrefix). Default time.Now; tests pin it.
-// SweepTTL takes now explicitly so batch jobs stay deterministic without
-// mutating this global.
+// SweepTTL/SweepDomain take now explicitly so batch jobs stay
+// deterministic without mutating this global.
 var TTLNow func() time.Time = time.Now
+
+// ExpiryAction selects what a two-watermark domain sweep (SweepDomain)
+// does with due data keys. T5 establishes this per-domain policy
+// registry: no T3 decision record existed in-repo, so the {drop |
+// tombstone, history_retention} contract from the T5 spec lives here,
+// next to the sidecars it governs.
+type ExpiryAction string
+
+const (
+	// ExpiryDrop deletes due data keys with their sidecars (watermark 1)
+	// and lets history fall to the second watermark per retention.
+	ExpiryDrop ExpiryAction = "drop"
+	// ExpiryTombstone replaces due data values with TombstoneValue and
+	// drops the sidecars: live reads miss, but the key still occupies
+	// the bucket until the application deletes it.
+	ExpiryTombstone ExpiryAction = "tombstone"
+)
+
+// TombstoneValue marks an expired-but-retained data key. Live reads
+// (GetLive, SeekLivePrefix) treat it as missing. Never write it as a
+// plain value: it would read back as missing.
+var TombstoneValue = []byte("\x00gneiss-tombstone\x00")
+
+// ExpiryPolicy is the per-domain expiry contract: the watermark-1
+// action plus how long history for expired records is retained before
+// the watermark-2 sweep may drop it.
+type ExpiryPolicy struct {
+	Action           ExpiryAction
+	HistoryRetention time.Duration
+}
+
+// expiryPolicies is the process-level policy registry (precedent:
+// index.Define, RegisterExtract). Zero value = default policy.
+var expiryPolicies = struct {
+	mu sync.RWMutex
+	by map[string]ExpiryPolicy
+}{by: make(map[string]ExpiryPolicy)}
+
+// SetExpiryPolicy installs the expiry policy for domain bucket. The zero
+// policy restores the default (drop, zero retention).
+func SetExpiryPolicy(bucket string, p ExpiryPolicy) {
+	expiryPolicies.mu.Lock()
+	defer expiryPolicies.mu.Unlock()
+	if p == (ExpiryPolicy{}) {
+		delete(expiryPolicies.by, bucket)
+		return
+	}
+	expiryPolicies.by[bucket] = p
+}
+
+// ExpiryPolicyFor returns the policy for domain bucket, or the default
+// (drop, zero retention) when none was installed.
+func ExpiryPolicyFor(bucket string) ExpiryPolicy {
+	expiryPolicies.mu.RLock()
+	defer expiryPolicies.mu.RUnlock()
+	if p, ok := expiryPolicies.by[bucket]; ok {
+		return p
+	}
+	return ExpiryPolicy{Action: ExpiryDrop}
+}
+
+// ExpireFunc is the watermark-1 hook SweepDomain runs per due key BEFORE
+// the record delete/tombstone (GC-before-delete ordering, the T4 need:
+// referrer drops happen while the record is still present, and a hook
+// error aborts the batch with data and sidecars untouched). A nil hook
+// is allowed and means "no extra work".
+type ExpireFunc func(tx *Tx, bucket, key []byte, deadline time.Time) error
 
 // ttlSep separates the BE deadline from the user key in byexp keys.
 const ttlSep = 0x00
@@ -281,9 +349,15 @@ func ttlExpiredAt(raw []byte, now time.Time) bool {
 	return !now.Before(dl)
 }
 
+// isTombstoned reports whether v is a watermark-1 tombstone marker.
+func isTombstoned(v []byte) bool {
+	return bytes.Equal(v, TombstoneValue)
+}
+
 // GetLive returns the value for key, or nil when the key is missing, its
 // bucket is missing, or its deadline has passed (passive filter, no
-// mutation). Slices alias the mmap: valid only during the tx, same as
+// mutation). Tombstoned keys (SweepDomain under ExpiryTombstone) also
+// read nil. Slices alias the mmap: valid only during the tx, same as
 // Bucket.Get. A corrupt sidecar entry hides the key (nil); use GetExpiry
 // or SweepTTL to surface the corruption as an error.
 func (tx *Tx) GetLive(bucket, key []byte) []byte {
@@ -295,7 +369,7 @@ func (tx *Tx) GetLive(bucket, key []byte) []byte {
 		return nil
 	}
 	v := bkt.Get(key)
-	if v == nil {
+	if v == nil || isTombstoned(v) {
 		return nil
 	}
 	var raw []byte
@@ -459,6 +533,9 @@ func (tx *Tx) SeekLivePrefix(bucket, prefix []byte) (iter.Seq[KV], error) {
 			if !bytes.HasPrefix(k, prefix) {
 				return
 			}
+			if isTombstoned(v) {
+				continue
+			}
 			if at != nil && ttlExpiredAt(at.Get(k), TTLNow()) {
 				continue
 			}
@@ -467,6 +544,139 @@ func (tx *Tx) SeekLivePrefix(bucket, prefix []byte) (iter.Seq[KV], error) {
 			}
 		}
 	}, nil
+}
+
+// SweepDomain is the two-watermark domain sweep, watermark 1: it deletes
+// (or tombstones, per ExpiryPolicyFor) up to limit entries whose deadline
+// has passed, in byexp order, with the same collect-then-mutate, atomic
+// batch, and fail-closed contract as SweepTTL. The difference is the
+// onExpire hook: it runs per due key BEFORE the record delete/tombstone
+// (GC-before-delete, the T4 need — chunk referrer drops and history
+// capture happen while the record is still present), and a hook error
+// aborts the batch with zero deletes committed. A nil hook means no
+// extra work. Watermark 2 (history past retention) is the history
+// package's SweepExpired: this function only records nothing itself, it
+// just applies the domain action; the hook owns the history capture.
+//
+// Tombstone action: the data value becomes TombstoneValue and both
+// sidecar entries are removed, so a later sweep never revisits the key
+// and live reads miss it. Tombstoned keys still occupy the bucket until
+// the application deletes them.
+//
+// limit <= 0 is a (0, nil, nil) no-op. next mirrors SweepTTL: the first
+// unvisited byexp key when the scan stopped at the limit, nil when done.
+func (tx *Tx) SweepDomain(bucket []byte, limit int, now time.Time, onExpire ExpireFunc) (swept int, next []byte, err error) {
+	const op = "ttl-sweep-domain"
+	if err := ttlCheckWritable(tx); err != nil {
+		return 0, nil, WrapE2(op, bucket, nil, err)
+	}
+	bkt, err := ttlDataBucket(tx, bucket)
+	if err != nil {
+		return 0, nil, WrapE2(op, bucket, nil, err)
+	}
+	if bkt.Get(appendCounterKey) != nil {
+		return 0, nil, WrapE2(op, bucket, nil, berrors.ErrTTLRefused)
+	}
+	if limit <= 0 {
+		return 0, nil, nil
+	}
+	byexp := tx.Bucket(ttlByExpName(bucket))
+	if byexp == nil {
+		return 0, nil, nil
+	}
+	at := tx.Bucket(ttlAtName(bucket))
+
+	c := byexp.Cursor()
+	k, _ := c.First()
+	var due []ttlDueEntry
+	var resume []byte
+	for ; k != nil; k, _ = c.Next() {
+		dl, userKey, splitErr := ttlSplitByExpKey(k)
+		if splitErr != nil {
+			return 0, nil, WrapE2(op, bucket, nil, splitErr)
+		}
+		if dl.After(now) {
+			break
+		}
+		if len(due) >= limit {
+			resume = append([]byte(nil), k...)
+			break
+		}
+		due = append(due, ttlDueEntry{
+			userKey:  userKey,
+			byKey:    append([]byte(nil), k...),
+			deadline: dl,
+		})
+	}
+	for _, e := range due {
+		var raw []byte
+		if at != nil {
+			raw = at.Get(e.userKey)
+		}
+		if raw == nil {
+			continue
+		}
+		dl, decErr := ttlDecodeDeadline(raw)
+		if decErr != nil {
+			return 0, nil, WrapE2(op, bucket, e.userKey, decErr)
+		}
+		if !dl.Equal(e.deadline) {
+			return 0, nil, WrapE2(op, bucket, e.userKey, berrors.ErrTTLCorrupt)
+		}
+	}
+
+	// Hook phase, still before any mutation: GC-before-delete. A hook
+	// error aborts with zero deletes committed.
+	if onExpire != nil {
+		for _, e := range due {
+			if err := onExpire(tx, bucket, e.userKey, e.deadline); err != nil {
+				return 0, nil, WrapE2(op, bucket, e.userKey, err)
+			}
+		}
+	}
+
+	action := ExpiryPolicyFor(string(bucket)).Action
+	if action == "" {
+		action = ExpiryDrop
+	}
+	for _, e := range due {
+		if action == ExpiryTombstone {
+			if bkt.Get(e.userKey) == nil {
+				ttlDeleteEntry(bkt, at, byexp, e.userKey, e.byKey)
+				continue
+			}
+			if err := bkt.Put(e.userKey, TombstoneValue); err != nil {
+				return 0, nil, WrapE2(op, bucket, e.userKey, err)
+			}
+			if at != nil {
+				if err := at.Delete(e.userKey); err != nil {
+					return 0, nil, WrapE2(op, bucket, e.userKey, err)
+				}
+			}
+			if err := byexp.Delete(e.byKey); err != nil {
+				return 0, nil, WrapE2(op, bucket, e.userKey, err)
+			}
+			continue
+		}
+		ttlDeleteEntry(bkt, at, byexp, e.userKey, e.byKey)
+	}
+	return len(due), resume, nil
+}
+
+// SweepDomain opens its own Update: batched domain sweep with the
+// watermark-1 hook. Do NOT call inside another Update/View.
+func (db *DB) SweepDomain(bucket []byte, limit int, now time.Time, onExpire ExpireFunc) (int, []byte, error) {
+	var swept int
+	var next []byte
+	err := db.Update(func(tx *Tx) error {
+		var err error
+		swept, next, err = tx.SweepDomain(bucket, limit, now, onExpire)
+		return err
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	return swept, next, nil
 }
 
 // DB wrappers open their own tx: do NOT call them inside another

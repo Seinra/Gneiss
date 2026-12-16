@@ -31,11 +31,14 @@ package gneiss
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"iter"
 	"sort"
 	"sync"
 
 	berrors "github.com/Seinra/gneiss/v2/errors"
+	recidx "github.com/Seinra/gneiss/v2/index"
+	"github.com/Seinra/gneiss/v2/records"
 )
 
 // idxSep separates the framed value from the data key in entry keys.
@@ -711,4 +714,483 @@ func (db *DB) VerifyIndex(name []byte) error {
 	return db.View(func(tx *Tx) error {
 		return tx.VerifyIndex(name)
 	})
+}
+
+// ---------------------------------------------------------------------------
+// Declarative record indexes (T3, S1-S3).
+//
+// Typed records (records.Record) live in the bucket naming their Type
+// (index.BucketForType, identity mapping — one Type per bucket, so
+// per-bucket schema versions stay sound). PutRecord/CreateRecord write
+// the records.Marshal envelope plus every declared index entry plus the
+// records.Registry schema snapshot in the SAME tx (atomicity precedent
+// PutIndexed/DeleteIndexed above); DeleteRecord prunes entries via the
+// stored bykey rows without needing the extractor. Bare Bucket.Put/Delete
+// neither read nor maintain record indexes. Definitions are process-global
+// (index.Define, same precedent as RegisterExtract) and must be
+// re-declared after every restart.
+//
+// Record storage key: rec.Key() (ULID string bytes). Schema snapshot:
+// records.SchemaBucketName bucket, key recSchemaSnapshotKey, encoded with
+// records.MarshalSchemaVersions (T2 handoff need 1).
+// ---------------------------------------------------------------------------
+
+// recSchemaSnapshotKey is the single key holding the whole schema-version
+// snapshot inside records.SchemaBucketName.
+var recSchemaSnapshotKey = []byte("snapshot")
+
+// recIdxPlan is one index's validated put plan: entry rows to prune and
+// to add, plus the bykey row to store. Planning validates everything
+// before any mutation so rejections leave stored data + index + schema
+// bytes untouched (precedent: idxWrite/idxPlanWrites).
+type recIdxPlan struct {
+	def     recidx.Definition
+	oldVals []string
+	newVals []string
+	remove  []string
+	add     []string
+}
+
+// recIdxRootName is the index root as engine bytes.
+func recIdxRootName() []byte {
+	return []byte(recidx.RootBucket)
+}
+
+// recIdxOpen navigates the nested index path root/bucket/name read-only;
+// any absent level yields nil (miss, not an error).
+func recIdxOpen(tx *Tx, bucket, name []byte) (values, bykey *Bucket) {
+	root := tx.Bucket(recIdxRootName())
+	if root == nil {
+		return nil, nil
+	}
+	bkt := root.Bucket(bucket)
+	if bkt == nil {
+		return nil, nil
+	}
+	idx := bkt.Bucket(name)
+	if idx == nil {
+		return nil, nil
+	}
+	return idx.Bucket([]byte(recidx.ValuesSegment)), idx.Bucket([]byte(recidx.ByKeySegment))
+}
+
+// recIdxEnsure navigates or creates the nested index path
+// root/bucket/name/{v,bykey}. Requires a write tx.
+func recIdxEnsure(tx *Tx, bucket, name []byte) (values, bykey *Bucket, err error) {
+	root, err := tx.CreateBucketIfNotExists(recIdxRootName())
+	if err != nil {
+		return nil, nil, err
+	}
+	bkt, err := root.CreateBucketIfNotExists(bucket)
+	if err != nil {
+		return nil, nil, err
+	}
+	idx, err := bkt.CreateBucketIfNotExists(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if values, err = idx.CreateBucketIfNotExists([]byte(recidx.ValuesSegment)); err != nil {
+		return nil, nil, err
+	}
+	if bykey, err = idx.CreateBucketIfNotExists([]byte(recidx.ByKeySegment)); err != nil {
+		return nil, nil, err
+	}
+	return values, bykey, nil
+}
+
+// recIdxOldVals resolves what is currently indexed for key: the bykey
+// row when present (source of truth — survives extractor changes), else
+// the extractor output of the stored envelope (legacy/hand-put rows).
+// Corrupt bytes fail closed with the stored data untouched.
+func recIdxOldVals(def recidx.Definition, bykey *Bucket, key, oldRaw []byte) ([]string, error) {
+	if bykey != nil {
+		if raw := bykey.Get(key); raw != nil {
+			return recidx.DecodeValues(raw)
+		}
+	}
+	if oldRaw == nil {
+		return nil, nil
+	}
+	oldRec, err := records.Unmarshal(oldRaw)
+	if err != nil {
+		return nil, err
+	}
+	vals, err := def.Extract(oldRec)
+	if err != nil {
+		return nil, err
+	}
+	return recidx.NormalizeValues(vals), nil
+}
+
+// recIdxCheckUnique fails closed with ErrIndexConflict when any new value
+// bucket already carries a different record id. Same-record re-put is
+// idempotent, never a conflict. Read-only: runs before any mutation.
+func recIdxCheckUnique(values *Bucket, plan recIdxPlan, key []byte) error {
+	if !plan.def.Unique || values == nil {
+		return nil
+	}
+	for _, v := range plan.newVals {
+		if v == "" {
+			continue
+		}
+		vb := values.Bucket([]byte(v))
+		if vb == nil {
+			continue
+		}
+		conflict := false
+		if err := vb.ForEach(func(k, _ []byte) error {
+			if !bytes.Equal(k, key) {
+				conflict = true
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if conflict {
+			return fmt.Errorf("%w: value %q", recidx.ErrIndexConflict, v)
+		}
+	}
+	return nil
+}
+
+// recIdxApplyPut writes one index's planned rows: prune removals (dropping
+// emptied value buckets so no litter accumulates), add additions, store
+// the bykey row (delete when the record indexes nothing).
+func recIdxApplyPut(values, bykey *Bucket, plan recIdxPlan, key []byte) error {
+	for _, v := range plan.remove {
+		if v == "" {
+			continue
+		}
+		vb := values.Bucket([]byte(v))
+		if vb == nil {
+			continue
+		}
+		if err := vb.Delete(key); err != nil {
+			return err
+		}
+		if k, _ := vb.Cursor().First(); k == nil {
+			if err := values.DeleteBucket([]byte(v)); err != nil {
+				return err
+			}
+		}
+	}
+	for _, v := range plan.add {
+		vb, err := values.CreateBucketIfNotExists([]byte(v))
+		if err != nil {
+			return err
+		}
+		if err := vb.Put(key, nil); err != nil {
+			return err
+		}
+	}
+	if len(plan.newVals) == 0 {
+		return bykey.Delete(key)
+	}
+	return bykey.Put(key, recidx.EncodeValues(plan.newVals))
+}
+
+// recIdxPlanPut validates one record write against every declared index:
+// old/new values, set diff, value sizes. Unique occupancy is checked here
+// too, before the first mutation.
+func recIdxPlanPut(tx *Tx, rec records.Record, key []byte, defs []recidx.Definition, oldRaw []byte) ([]recIdxPlan, error) {
+	valuesByDef := make([]*Bucket, len(defs))
+	bykeyByDef := make([]*Bucket, len(defs))
+	plans := make([]recIdxPlan, 0, len(defs))
+	for i, def := range defs {
+		values, bykey := recIdxOpen(tx, []byte(def.Bucket), []byte(def.Name))
+		oldVals, err := recIdxOldVals(def, bykey, key, oldRaw)
+		if err != nil {
+			return nil, err
+		}
+		newVals, err := def.Extract(rec)
+		if err != nil {
+			return nil, err
+		}
+		newVals = recidx.NormalizeValues(newVals)
+		for _, v := range newVals {
+			if len(v) > MaxKeySize {
+				return nil, fmt.Errorf("%w: index value of %d bytes", berrors.ErrKeyTooLarge, len(v))
+			}
+		}
+		remove, add := recidx.DiffValues(oldVals, newVals)
+		plans = append(plans, recIdxPlan{
+			def:     def,
+			oldVals: oldVals,
+			newVals: newVals,
+			remove:  remove,
+			add:     add,
+		})
+		valuesByDef[i], bykeyByDef[i] = values, bykey
+	}
+	for i, plan := range plans {
+		if err := recIdxCheckUnique(valuesByDef[i], plan, key); err != nil {
+			return nil, err
+		}
+	}
+	return plans, nil
+}
+
+// CreateRecord mints a record via records.NewRecord (T2 handoff need 3:
+// NewRecord call sites are the first prod callers of Marshal) and writes
+// it with PutRecord in the same tx. Empty types fail closed with
+// records.ErrEmptyRecordType and write nothing.
+func (tx *Tx) CreateRecord(recordType string, payload []byte, reg *records.Registry) (records.Record, error) {
+	const op = "ridx-create"
+	rec, err := records.NewRecord(recordType, payload)
+	if err != nil {
+		return records.Record{}, WrapE2(op, []byte(recordType), nil, err)
+	}
+	if err := tx.PutRecord(rec, reg); err != nil {
+		return records.Record{}, err
+	}
+	return rec, nil
+}
+
+// PutRecord writes rec (records.Marshal envelope) under rec.Key() in the
+// bucket naming rec.Type, maintains every index declared for that bucket,
+// and persists reg.Export() via records.MarshalSchemaVersions in the SAME
+// tx. No live Definition for the bucket fails closed with
+// index.ErrNoSuchIndex and writes nothing; a unique-index value already
+// carried by another record fails closed with index.ErrIndexConflict and
+// likewise writes nothing (validated before the first mutation).
+// Requires a write tx.
+func (tx *Tx) PutRecord(rec records.Record, reg *records.Registry) error {
+	const op = "ridx-put"
+	if err := ttlCheckWritable(tx); err != nil {
+		return WrapE2(op, nil, nil, err)
+	}
+	if rec.Type == "" {
+		return WrapE2(op, nil, nil, records.ErrEmptyRecordType)
+	}
+	bucket := []byte(recidx.BucketForType(rec.Type))
+	key := rec.Key()
+	// Marshal first: the envelope codec failing aborts before anything is
+	// read or written.
+	raw, err := records.Marshal(rec)
+	if err != nil {
+		return WrapE2(op, bucket, key, err)
+	}
+	defs := recidx.Definitions(string(bucket))
+	if len(defs) == 0 {
+		// Declare first, fail closed. The reserved root can never hold
+		// definitions (Define panics), so writes there land here too.
+		return WrapE2(op, bucket, key, recidx.ErrNoSuchIndex)
+	}
+	var oldRaw []byte
+	if bkt := tx.Bucket(bucket); bkt != nil {
+		oldRaw = bkt.Get(key)
+	}
+	plans, err := recIdxPlanPut(tx, rec, key, defs, oldRaw)
+	if err != nil {
+		return WrapE2(op, bucket, key, err)
+	}
+	dataBkt, err := tx.CreateBucketIfNotExists(bucket)
+	if err != nil {
+		return WrapE2(op, bucket, key, err)
+	}
+	if err := dataBkt.Put(key, raw); err != nil {
+		return WrapE2(op, bucket, key, err)
+	}
+	for _, plan := range plans {
+		values, bykey, err := recIdxEnsure(tx, []byte(plan.def.Bucket), []byte(plan.def.Name))
+		if err != nil {
+			return WrapE2(op, bucket, key, err)
+		}
+		if err := recIdxApplyPut(values, bykey, plan, key); err != nil {
+			return WrapE2(op, bucket, key, err)
+		}
+	}
+	if err := tx.PersistRecordSchema(reg); err != nil {
+		return err
+	}
+	return nil
+}
+
+// GetRecord decodes the record stored under key in bucket. Missing
+// buckets and missing keys fail closed with index.ErrRecordNotFound;
+// malformed envelopes fail closed with records.ErrMalformedEnvelope.
+// Works in a read or write tx.
+func (tx *Tx) GetRecord(bucket, key []byte) (records.Record, error) {
+	const op = "ridx-get"
+	if tx.db == nil {
+		return records.Record{}, WrapE2(op, bucket, key, berrors.ErrTxClosed)
+	}
+	bkt := tx.Bucket(bucket)
+	if bkt == nil {
+		return records.Record{}, WrapE2(op, bucket, key, recidx.ErrRecordNotFound)
+	}
+	raw := bkt.Get(key)
+	if raw == nil {
+		return records.Record{}, WrapE2(op, bucket, key, recidx.ErrRecordNotFound)
+	}
+	rec, err := records.Unmarshal(raw)
+	if err != nil {
+		return records.Record{}, WrapE2(op, bucket, key, err)
+	}
+	return rec, nil
+}
+
+// DeleteRecord deletes the record under key in bucket and prunes its
+// index entries in the SAME tx. Idempotent: deleting a missing key is
+// nil and writes nothing. A corrupt bykey row fails closed with the
+// record row untouched. Requires a write tx.
+func (tx *Tx) DeleteRecord(bucket, key []byte) error {
+	const op = "ridx-delete"
+	if err := ttlCheckWritable(tx); err != nil {
+		return WrapE2(op, bucket, key, err)
+	}
+	defs := recidx.Definitions(string(bucket))
+	if len(defs) == 0 {
+		return WrapE2(op, bucket, key, recidx.ErrNoSuchIndex)
+	}
+	bkt := tx.Bucket(bucket)
+	var oldRaw []byte
+	if bkt != nil {
+		oldRaw = bkt.Get(key)
+	}
+	if oldRaw == nil {
+		return nil // idempotent: missing keys are nil and write nothing
+	}
+	type prune struct {
+		values, bykey *Bucket
+		oldVals       []string
+	}
+	prunes := make([]prune, 0, len(defs))
+	for _, def := range defs {
+		values, bykey := recIdxOpen(tx, []byte(def.Bucket), []byte(def.Name))
+		oldVals, err := recIdxOldVals(def, bykey, key, oldRaw)
+		if err != nil {
+			// Corrupt bykey aborts with the record row untouched.
+			return WrapE2(op, bucket, key, err)
+		}
+		prunes = append(prunes, prune{values: values, bykey: bykey, oldVals: oldVals})
+	}
+	// Prune index rows first so every abort below leaves the record row
+	// intact; the data delete lands last in the same tx.
+	for _, p := range prunes {
+		for _, v := range p.oldVals {
+			if v == "" {
+				continue
+			}
+			if p.values == nil {
+				continue
+			}
+			vb := p.values.Bucket([]byte(v))
+			if vb == nil {
+				continue
+			}
+			if err := vb.Delete(key); err != nil {
+				return WrapE2(op, bucket, key, err)
+			}
+			if k, _ := vb.Cursor().First(); k == nil {
+				if err := p.values.DeleteBucket([]byte(v)); err != nil {
+					return WrapE2(op, bucket, key, err)
+				}
+			}
+		}
+		if p.bykey != nil {
+			if err := p.bykey.Delete(key); err != nil {
+				return WrapE2(op, bucket, key, err)
+			}
+		}
+	}
+	if err := bkt.Delete(key); err != nil {
+		return WrapE2(op, bucket, key, err)
+	}
+	return nil
+}
+
+// SeekRecordIndex returns the record keys carrying value in index name
+// over bucket, in lexicographic (ULID time) order. Unknown indexes fail
+// closed with index.ErrNoSuchIndex; unknown values yield an empty
+// sequence. Slices alias the mmap: valid only during the tx. Works in a
+// read or write tx.
+func (tx *Tx) SeekRecordIndex(bucket, name, value []byte) (iter.Seq[[]byte], error) {
+	const op = "ridx-seek"
+	if tx.db == nil {
+		return nil, WrapE2(op, bucket, name, berrors.ErrTxClosed)
+	}
+	if _, ok := recidx.Lookup(string(bucket), string(name)); !ok {
+		return nil, WrapE2(op, bucket, name, recidx.ErrNoSuchIndex)
+	}
+	values, _ := recIdxOpen(tx, bucket, name)
+	if values == nil {
+		return func(yield func([]byte) bool) {}, nil
+	}
+	vb := values.Bucket(value)
+	if vb == nil {
+		return func(yield func([]byte) bool) {}, nil
+	}
+	return func(yield func([]byte) bool) {
+		cursor := vb.Cursor()
+		for k, _ := cursor.First(); k != nil; k, _ = cursor.Next() {
+			if !yield(k) {
+				return
+			}
+		}
+	}, nil
+}
+
+// PersistRecordSchema writes reg.Export() encoded with
+// records.MarshalSchemaVersions into records.SchemaBucketName in this tx.
+// A nil registry is a no-op. Requires a write tx.
+func (tx *Tx) PersistRecordSchema(reg *records.Registry) error {
+	const op = "ridx-schema-save"
+	if reg == nil {
+		return nil
+	}
+	if err := ttlCheckWritable(tx); err != nil {
+		return WrapE2(op, nil, nil, err)
+	}
+	snap, err := records.MarshalSchemaVersions(reg.Export())
+	if err != nil {
+		return WrapE2(op, nil, nil, err)
+	}
+	bkt, err := tx.CreateBucketIfNotExists([]byte(records.SchemaBucketName))
+	if err != nil {
+		return WrapE2(op, nil, nil, err)
+	}
+	if err := bkt.Put(recSchemaSnapshotKey, snap); err != nil {
+		return WrapE2(op, nil, nil, err)
+	}
+	return nil
+}
+
+// LoadRecordSchemaVersions reads the persisted schema snapshot back
+// (records.UnmarshalSchemaVersions). Absent bucket or key yields an empty
+// map and nil error (fresh database). Works in a read or write tx.
+func (tx *Tx) LoadRecordSchemaVersions() (map[string]uint64, error) {
+	const op = "ridx-schema-load"
+	if tx.db == nil {
+		return nil, WrapE2(op, nil, nil, berrors.ErrTxClosed)
+	}
+	bkt := tx.Bucket([]byte(records.SchemaBucketName))
+	if bkt == nil {
+		return map[string]uint64{}, nil
+	}
+	raw := bkt.Get(recSchemaSnapshotKey)
+	if raw == nil {
+		return map[string]uint64{}, nil
+	}
+	snap, err := records.UnmarshalSchemaVersions(raw)
+	if err != nil {
+		return nil, WrapE2(op, nil, nil, err)
+	}
+	return snap, nil
+}
+
+// LoadRecordSchemaVersions opens its own View: read-only schema-snapshot
+// load (precedent: DB.VerifyIndex). Callers invoke it at open (T2
+// handoff need 1: UnmarshalSchemaVersions on open); db.go owns the open
+// path and is outside the T3 surfaces, so no automatic hook ships here.
+func (db *DB) LoadRecordSchemaVersions() (map[string]uint64, error) {
+	var snap map[string]uint64
+	if err := db.View(func(tx *Tx) error {
+		var err error
+		snap, err = tx.LoadRecordSchemaVersions()
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	return snap, nil
 }

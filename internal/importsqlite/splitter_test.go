@@ -148,6 +148,26 @@ func TestParseLiteralTable(t *testing.T) {
 				t.Fatalf("bad empty blob: %#v", v)
 			}
 		}},
+		{"unistr-lf", `unistr('A\u000aB')`, func(t *testing.T, v importsqlite.Value) {
+			if !v.IsText || v.S != "A\nB" {
+				t.Fatalf("bad unistr lf: %#v", v)
+			}
+		}},
+		{"unistr-eacute", `unistr('\u00e9')`, func(t *testing.T, v importsqlite.Value) {
+			if !v.IsText || v.S != "é" {
+				t.Fatalf("bad unistr e-acute: %#v", v)
+			}
+		}},
+		{"unistr-backslash", `unistr('C:\\U')`, func(t *testing.T, v importsqlite.Value) {
+			if !v.IsText || v.S != `C:\U` {
+				t.Fatalf("bad unistr backslash: %#v", v)
+			}
+		}},
+		{"unistr-quote", `unistr('q''q')`, func(t *testing.T, v importsqlite.Value) {
+			if !v.IsText || v.S != "q'q" {
+				t.Fatalf("bad unistr quote: %#v", v)
+			}
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

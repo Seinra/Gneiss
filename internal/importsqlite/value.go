@@ -67,7 +67,13 @@ func (v Value) String() string {
 
 // ParseLiteral parses one SQL literal as emitted by .dump MODE_Insert
 // quoting (shell.c.in:4560): NULL, integers, reals, 'text' with ”
-// escapes, X'hex' blobs. Anything else fails closed.
+// escapes, X'hex' blobs, and unistr('...') for text carrying control or
+// non-ASCII characters (modern sqlite3 CLI: \uXXXX escapes, \\ for
+// backslash, ” for quotes; anything else after a backslash is the
+// same "invalid Unicode escape" refusal sqlite raises). Raw
+// characters pass through (sqlite accepts raw non-ASCII/LF inside
+// unistr; the dumper escapes controls as \u). Anything else fails
+// closed.
 func ParseLiteral(src string) (Value, error) {
 	s := strings.TrimSpace(src)
 	if s == "" {
@@ -87,6 +93,9 @@ func ParseLiteral(src string) (Value, error) {
 		v := mkValue(KindBlob)
 		v.B = raw
 		return v, nil
+	}
+	if len(s) >= 8 && strings.EqualFold(s[:7], "unistr(") && s[len(s)-1] == ')' {
+		return parseUnistr(s)
 	}
 	if s[0] == '\'' {
 		if len(s) < 2 || s[len(s)-1] != '\'' {
@@ -119,5 +128,51 @@ func ParseLiteral(src string) (Value, error) {
 	}
 	v := mkValue(KindInt)
 	v.I = n
+	return v, nil
+}
+
+// parseUnistr decodes a unistr('...') literal: ” quote escapes are
+// resolved first (SQL layer), then \uXXXX → rune and \\ →
+// backslash (unistr layer). Any other backslash escape fails closed
+// with the same "invalid Unicode escape" refusal sqlite raises.
+func parseUnistr(s string) (Value, error) {
+	inner := strings.TrimSpace(s[len("unistr(") : len(s)-1])
+	if len(inner) < 2 || inner[0] != '\'' || inner[len(inner)-1] != '\'' {
+		return Value{}, fmt.Errorf("importsqlite: bad unistr literal %q", s)
+	}
+	body := strings.ReplaceAll(inner[1:len(inner)-1], "''", "'")
+	var b strings.Builder
+	b.Grow(len(body))
+	for i := 0; i < len(body); {
+		c := body[i]
+		if c != '\\' {
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		if i+1 >= len(body) {
+			return Value{}, fmt.Errorf("importsqlite: invalid Unicode escape in %q", s)
+		}
+		e := body[i+1]
+		switch e {
+		case '\\':
+			b.WriteByte('\\')
+			i += 2
+		case 'u':
+			if i+6 > len(body) {
+				return Value{}, fmt.Errorf("importsqlite: invalid Unicode escape in %q", s)
+			}
+			n, err := strconv.ParseUint(body[i+2:i+6], 16, 32)
+			if err != nil {
+				return Value{}, fmt.Errorf("importsqlite: invalid Unicode escape in %q", s)
+			}
+			b.WriteRune(rune(n))
+			i += 6
+		default:
+			return Value{}, fmt.Errorf("importsqlite: invalid Unicode escape in %q", s)
+		}
+	}
+	v := mkValue(KindText)
+	v.S = b.String()
 	return v, nil
 }
