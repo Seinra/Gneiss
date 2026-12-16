@@ -52,7 +52,7 @@ func historyKey(id string, seq uint64) []byte {
 // splitHistoryKey inverts historyKey. Malformed keys fail closed.
 func splitHistoryKey(key []byte) (string, uint64, error) {
 	id, seqStr, found := strings.Cut(string(key), "/")
-	if !found || id == "" {
+	if !found || id == "" || seqStr == "" {
 		return "", 0, fmt.Errorf("%w: %q", ErrNoSuchVersion, key)
 	}
 	var seq uint64

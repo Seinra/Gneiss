@@ -305,6 +305,93 @@ func TestT5SweepTombstoneKeepsHistory(t *testing.T) {
 	}))
 }
 
+// T5 fix: tombstoned keys carry no manifest; Verify passes and Rebuild
+// skips tombstone values.
+func TestT5ManifestTombstoneAware(t *testing.T) {
+	db := openHistoryTestDB(t)
+	ns := "tombs2"
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	rec := historyRecord(t, ns, "payload-data-1234", base)
+	historyPutRecord(t, db, ns, rec)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		if _, err := chunks.Put(tx, ns, string(rec.Key()), rec.Data, 4); err != nil {
+			return err
+		}
+		return history.SetManifest(tx, ns, string(rec.Key()), 1, manifestIDs(rec.Data, 4))
+	}))
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		bkt := tx.Bucket([]byte(ns))
+		require.NotNil(t, bkt)
+		if err := bkt.Put(rec.Key(), gneiss.TombstoneValue); err != nil {
+			return err
+		}
+		return history.DropManifest(tx, ns, string(rec.Key()))
+	}))
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		return history.VerifyManifest(tx, ns, 1)
+	}))
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		n, err := history.RebuildManifest(tx, ns, 4, 1)
+		require.NoError(t, err)
+		require.Equal(t, 0, n)
+		return nil
+	}))
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		_, _, err := history.GetManifest(tx, ns, string(rec.Key()))
+		require.ErrorIs(t, err, history.ErrNoSuchManifest)
+		return history.VerifyManifest(tx, ns, 1)
+	}))
+}
+
+// T5 pin: SweepExpired due boundary is mark+retention <= now; exact ==now
+// sweeps, 1ns before does not.
+func TestT5SweepExpiredExactBoundary(t *testing.T) {
+	db := openHistoryTestDB(t)
+	ns := "bnd"
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	rec := historyRecord(t, ns, "v1", base)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		_, err := history.Append(tx, ns, rec)
+		return err
+	}))
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		return history.MarkExpired(tx, ns, rec.ID.String(), base.Add(time.Minute))
+	}))
+	due := base.Add(time.Minute).Add(time.Hour)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		n, err := history.SweepExpired(tx, ns, 10, due.Add(-time.Nanosecond), time.Hour)
+		require.NoError(t, err)
+		require.Equal(t, 0, n)
+		return nil
+	}))
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		n, err := history.SweepExpired(tx, ns, 10, due, time.Hour)
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+		return nil
+	}))
+}
+
+// T5 fix: empty seq part rejects with ErrNoSuchVersion.
+func TestT5SplitHistoryKeyEmptySeq(t *testing.T) {
+	db := openHistoryTestDB(t)
+	ns := "badseq"
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	rec := historyRecord(t, ns, "v1", base)
+	raw, err := records.Marshal(rec)
+	require.NoError(t, err)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		bkt, err := tx.CreateBucketIfNotExists(history.HistoryBucketName(ns))
+		require.NoError(t, err)
+		return bkt.Put([]byte(rec.ID.String()+"/"), raw)
+	}))
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		_, _, err := history.Latest(tx, ns, rec.ID.String())
+		require.ErrorIs(t, err, history.ErrNoSuchVersion)
+		return nil
+	}))
+}
+
 func pinExpiry(t *testing.T, db *gneiss.DB, ns string, rec records.Record, dl time.Time) {
 	t.Helper()
 	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {

@@ -1,6 +1,7 @@
 package history
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 
@@ -149,6 +150,9 @@ func RebuildManifest(tx *gneiss.Tx, namespace string, chunkSize int, schemaVersi
 	}
 	var entries []entry
 	if err := data.ForEach(func(k, v []byte) error {
+		if bytes.Equal(v, gneiss.TombstoneValue) {
+			return nil
+		}
 		rec, err := records.Unmarshal(v)
 		if err != nil {
 			return gneiss.WrapE2(op, []byte(namespace), append([]byte(nil), k...), err)
@@ -185,6 +189,9 @@ func RebuildManifest(tx *gneiss.Tx, namespace string, chunkSize int, schemaVersi
 //
 // Malformed rows fail with ErrManifestCorrupt. Works in any tx; writes
 // nothing.
+// Tombstone rule: data keys holding gneiss.TombstoneValue (watermark-1
+// tombstone action) carry no manifest entry. VerifyManifest skips them
+// and RebuildManifest does not re-derive entries for them.
 func VerifyManifest(tx *gneiss.Tx, namespace string, schemaVersion uint64) error {
 	const op = "history-manifest-verify"
 	if namespace == "" {
@@ -196,7 +203,10 @@ func VerifyManifest(tx *gneiss.Tx, namespace string, schemaVersion uint64) error
 	}
 	manifest := tx.Bucket(ManifestBucketName(namespace))
 	chunkBytes := tx.Bucket(chunks.DataBucketName(namespace))
-	if err := data.ForEach(func(k, _ []byte) error {
+	if err := data.ForEach(func(k, v []byte) error {
+		if bytes.Equal(v, gneiss.TombstoneValue) {
+			return nil
+		}
 		key := append([]byte(nil), k...)
 		var raw []byte
 		if manifest != nil {

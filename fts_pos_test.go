@@ -127,6 +127,70 @@ func TestT5FTSPositionalNeedsReindex(t *testing.T) {
 	}))
 }
 
+// T5 fix: FTSDelete prunes positional postings; delete clears phrase +
+// snippet and drops the orphaned pos term key.
+func TestT5FTSDeleteClearsPositions(t *testing.T) {
+	db := openPosTestDB(t)
+	posIndex(t, db, "docs", map[uint64]string{1: "quick brown fox", 2: "quick brown"})
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		return tx.FTSDelete([]byte("docs"), 1)
+	}))
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		res, err := tx.FTSSearch([]byte("docs"), "fox")
+		require.NoError(t, err)
+		require.Empty(t, res)
+		pres, err := tx.FTSSearchPhrase([]byte("docs"), "quick brown")
+		require.NoError(t, err)
+		require.Len(t, pres, 1)
+		require.Equal(t, uint64(2), pres[0].RowID)
+		_, err = tx.FTSSnippet([]byte("docs"), 1, "quick", "quick brown fox", 2)
+		require.ErrorIs(t, err, gneiss.ErrFTSNoMatch)
+		posBkt := tx.Bucket([]byte("_fts_docs_pos"))
+		require.NotNil(t, posBkt)
+		count := 0
+		require.NoError(t, posBkt.ForEach(func(k, v []byte) error {
+			count++
+			return nil
+		}))
+		require.Equal(t, 2, count)
+		return nil
+	}))
+}
+
+// T5 fix: pre-v2 FTSDelete fails closed with the reindex sentinel.
+func TestT5FTSDeletePreV2FailClosed(t *testing.T) {
+	db := openPosTestDB(t)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		if err := tx.CreateFTSIndex([]byte("old")); err != nil {
+			return err
+		}
+		cfg := tx.Bucket([]byte("_fts_old_cfg"))
+		if cfg == nil {
+			t.Fatal("cfg bucket missing")
+		}
+		if err := cfg.Put([]byte("tokenizerVersion"), []byte("snowball-es-v1")); err != nil {
+			return err
+		}
+		return tx.DeleteBucket([]byte("_fts_old_pos"))
+	}))
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		err := tx.FTSDelete([]byte("old"), 1)
+		require.ErrorIs(t, err, gneiss.ErrNeedsReindex)
+		return nil
+	}))
+}
+
+// T5 fix: same-length divergent caller text fails closed.
+func TestT5FTSSnippetDivergentSameLength(t *testing.T) {
+	db := openPosTestDB(t)
+	posIndex(t, db, "docs", map[uint64]string{1: "alpha beta gamma"})
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		_, err := tx.FTSSnippet([]byte("docs"), 1, "beta", "alpha delta gamma", 1)
+		require.ErrorIs(t, err, gneiss.ErrFTSNoMatch)
+		return nil
+	}))
+}
+
 // T5 S2: ReindexFTSClear also clears positional postings; re-adding
 // restores phrase search.
 func TestT5FTSReindexClearsPositions(t *testing.T) {

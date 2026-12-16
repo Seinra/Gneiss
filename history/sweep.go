@@ -112,9 +112,14 @@ func isNoSuchManifest(err error) bool {
 // SweepExpired is watermark 2: for namespace it drops history versions
 // (and the expiry mark) of every record whose mark + retention has
 // elapsed, up to limit records. Returns the number of records swept.
-// Retention is the domain's ExpiryPolicy.HistoryRetention: pass it in
-// (the caller owns the policy lookup, same as SweepDomain's caller owns
-// the hook). limit <= 0 is a (0, nil) no-op. Requires a write tx.
+// A record is due when mark+retention <= now: the exact ==now boundary
+// sweeps (1ns before does not). Retention is the domain's
+// ExpiryPolicy.HistoryRetention: pass it in (the caller owns the policy
+// lookup, same as SweepDomain's caller owns the hook). limit <= 0 is a
+// (0, nil) no-op. limit caps records per call; unlike SweepTTL/SweepDomain
+// there is no next cursor to resume from: swept marks are deleted, so
+// callers resume by calling again and the next call rescans from the
+// head. Requires a write tx.
 func SweepExpired(tx *gneiss.Tx, namespace string, limit int, now time.Time, retention time.Duration) (int, error) {
 	const op = "history-sweep-expired"
 	if !tx.Writable() {

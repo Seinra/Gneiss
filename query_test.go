@@ -152,6 +152,52 @@ func TestT5QueryIntersect(t *testing.T) {
 	require.Equal(t, []uint64{2}, queryKeys(rows))
 }
 
+// T5 pin: index+FTS intersect with disjoint hits is empty; an index
+// miss joined with an FTS hit is also empty.
+func TestT5QueryIntersectHitMissEmpty(t *testing.T) {
+	db := openQueryTestDB(t)
+	queryFixture(t, db)
+	rows := queryCollect(t, db, gneiss.Find([]byte("items")).WhereIndex([]byte("byword"), []byte("alpha")).WhereFTS([]byte("q"), gneiss.FTSQuery{Any: []string{"delta"}}).Build())
+	require.Empty(t, rows)
+	rows2 := queryCollect(t, db, gneiss.Find([]byte("items")).WhereIndex([]byte("byword"), []byte("zzz")).WhereFTS([]byte("q"), gneiss.FTSQuery{Any: []string{"bravo"}}).Build())
+	require.Empty(t, rows2)
+}
+
+// T5 pin: the FTS join key is the 8-byte rowid; a bucket keyed by plain
+// strings never joins, so the intersect is empty even when both sides
+// hit logically.
+func TestT5QueryIntersectNonRowidEmpty(t *testing.T) {
+	db := openQueryTestDB(t)
+	queryFixture(t, db)
+	gneiss.RegisterExtract([]byte("byword_str"), queryWords)
+	t.Cleanup(func() { gneiss.RegisterExtract([]byte("byword_str"), nil) })
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		bkt, err := tx.CreateBucketIfNotExists([]byte("stritems"))
+		if err != nil {
+			return err
+		}
+		if err := bkt.Put([]byte("s1"), []byte("alpha bravo")); err != nil {
+			return err
+		}
+		return bkt.Put([]byte("s2"), []byte("alpha charlie"))
+	}))
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		if err := tx.CreateIndex([]byte("byword_str"), []byte("stritems"), gneiss.IndexOpts{VersionKey: "v1"}); err != nil {
+			return err
+		}
+		if err := tx.PutIndexed([]byte("stritems"), []byte("s1"), []byte("alpha bravo")); err != nil {
+			return err
+		}
+		return tx.PutIndexed([]byte("stritems"), []byte("s2"), []byte("alpha charlie"))
+	}))
+	idxOnly := queryCollect(t, db, gneiss.Find([]byte("stritems")).WhereIndex([]byte("byword_str"), []byte("alpha")).Build())
+	require.Len(t, idxOnly, 2)
+	ftsOnly := queryCollect(t, db, gneiss.Find([]byte("items")).WhereFTS([]byte("q"), gneiss.FTSQuery{Any: []string{"alpha"}}).Build())
+	require.NotEmpty(t, ftsOnly)
+	joined := queryCollect(t, db, gneiss.Find([]byte("stritems")).WhereIndex([]byte("byword_str"), []byte("alpha")).WhereFTS([]byte("q"), gneiss.FTSQuery{Any: []string{"alpha"}}).Build())
+	require.Empty(t, joined)
+}
+
 // T5 S3: no constraints = ordered full scan with Limit/Offset.
 func TestT5QueryFullScan(t *testing.T) {
 	db := openQueryTestDB(t)

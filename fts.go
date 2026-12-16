@@ -226,6 +226,13 @@ func (tx *Tx) FTSDelete(name []byte, rowid uint64) error {
 	if err != nil {
 		return err
 	}
+	if err := ftsCheckTokenizerVersion(cfg); err != nil {
+		return err
+	}
+	posBucket, err := ftsOpenPosBucket(tx, name)
+	if err != nil {
+		return err
+	}
 
 	rowKey := ftsRowIDKey(rowid)
 	old := docs.Get(rowKey)
@@ -237,6 +244,9 @@ func (tx *Tx) FTSDelete(name []byte, rowid uint64) error {
 		return err
 	}
 	if err := ftsPruneRowID(terms, rowid); err != nil {
+		return err
+	}
+	if err := ftsPruneRowIDPos(posBucket, rowid); err != nil {
 		return err
 	}
 	if err := docs.Delete(rowKey); err != nil {
@@ -587,6 +597,9 @@ func (tx *Tx) FTSSnippet(name []byte, rowid uint64, query, text string, width in
 
 	stream := ftsTokenizeWithPos(text)
 	if first >= len(stream) {
+		return "", ErrFTSNoMatch
+	}
+	if _, ok := wanted[stream[first].tok]; !ok {
 		return "", ErrFTSNoMatch
 	}
 	if width < 0 {
