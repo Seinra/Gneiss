@@ -1,11 +1,10 @@
 // Package history implements record versioning, per-record chunk
-// manifests, and the watermark-2 expiry sweep (T5, S1-S3) on top of the
-// gneiss engine.
+// manifests, and the watermark-2 expiry sweep on top of the gneiss engine.
 //
 // Layout decision (why a package, not root files): history rides beside
-// TTL and chunk state (the T4 follow-up note in chunks/chunks.go assigns
-// T5 the record->chunks manifest, TTL interplay, and the rebuild/verifier
-// story), and it needs both the engine API and the chunks package. A root
+// TTL and chunk state (chunks/chunks.go assigns this package the
+// record->chunks manifest, TTL interplay, and the rebuild/verifier story),
+// and it needs both the engine API and the chunks package. A root
 // file cannot import chunks (chunks imports the root: cycle), while a
 // separate package reuses the public Tx API only — same precedent as
 // chunks/, index/, and records/. The engine files stay additive: fts.go
