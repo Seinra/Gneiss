@@ -43,14 +43,15 @@ transaction; none of it moves into the primary.
 - `fts.go` — positional FTS index creation and postings
   (`CreateFTSIndex`) ([`fts.go`](../fts.go)).
 - `cas.go` — compare-and-swap primitives (`UpdateCAS`, `CreateOnly`,
-  retry helpers) ([`cas.go`](../cas.go)).
+  `UpdateCASWithRetry`; CAS-merge helper `UpdateCASMerge` lives in
+  `e2.go`) ([`cas.go`](../cas.go)).
 - `seam.go` — `registry` / `delivery_queue` / `idempotency` bucket
   protocols, conflicts as `ErrCASConflict` ([`seam.go`](../seam.go)).
 
 ### `records/`
 
 Typed records: deterministic CBOR envelopes, record keys, and
-`schema_version` migrations (`Registry.Migrate`, `Registry.SchemaVersion`).
+versioned schema migrations (`Registry.Migrate`, `Registry.SchemaVersion`).
 Source: [`records/`](../records/) ·
 [API](https://pkg.go.dev/github.com/Seinra/gneiss/v2/records)
 

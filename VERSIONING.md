@@ -25,7 +25,8 @@ The owner declares one scope line per MINOR before its first tag. Open:
 - `2.2`: write-mitigation chain (BulkPut/NoSync/knobs) + hardening
   (NoSync guard) — tagged `v2.2.0`.
 - `2.3`: substrate primitives — typed records, declarative indexes in-Tx,
-  chunks + refcount, per-record history, TTL policy, positional FTS,
+  chunks + refcount, per-record history, TTL policy extension
+  (two-watermark decay interplay), positional FTS,
   query builder, vector sidecar + W14. Anything outside that list opens
   `2.4`. Owner-ratified 2026-12-17; tagged `v2.3.0` (GitHub release
   with windows/amd64 binary + `SHA256SUMS.txt`).

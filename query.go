@@ -1,4 +1,4 @@
-// Query builder (T5, S3): Find/Where/OrderBy/Limit/Scan over secondary
+// Query builder (T5, S3): Find/WhereIndex/WhereFTS/OrderByKey/Limit/Scan over secondary
 // indexes (T3) + FTS (E2 S5 FTSSearchQ). Go only, no parser.
 //
 // Spirit: ~dumb, no planner, no costs. One source decides the candidate
@@ -59,8 +59,8 @@ type Query struct {
 	offset     int
 }
 
-// queryBuilder is the fluent builder for Query: Find(...).Where...()
-// .Order...().Limit().Offset().Build().
+// queryBuilder is the fluent builder for Query: Find(...).WhereIndex(...)
+// .WhereFTS(...).OrderByKey().Limit().Offset().Build().
 type queryBuilder struct {
 	query Query
 }

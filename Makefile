@@ -52,6 +52,14 @@ coverage:
 	go test -v -timeout ${TESTFLAGS_TIMEOUT} \
 		-coverprofile cover.out -covermode atomic
 
+.PHONY: docs-links
+	docs-links:
+	python3 scripts/check-doc-links.py
+
+.PHONY: quickstart-check
+quickstart-check:
+	python3 scripts/check-quickstart.py
+
 BOLT_CMD=gneiss
 
 build:

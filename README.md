@@ -43,8 +43,7 @@ Gneiss uses [semantic versioning](https://semver.org) on the 2.x track; scope li
 Fork of bbolt: same on-disk format (v1 readers ignore new
 buckets), plus evolved Go APIs (v2.0.2 superseded the retracted
 v2.0.0/v2.0.1 tags and shipped the array freelist backend removal as
-BREAKING; see [CHANGELOG/CHANGELOG-2.0.2.md](CHANGELOG/CHANGELOG-2.0.2.md)). Behavior is pinned by `seam_test.go`,
-`e2_test.go`, `cas_test.go` and the `BBOLT_VERIFY=all` suite (single `hashmap` backend).
+BREAKING; see [CHANGELOG/CHANGELOG-2.0.2.md](CHANGELOG/CHANGELOG-2.0.2.md)).
 
 Core identity: single-writer ACID primary, replaceable derived indexes
 (FTS lives beside the core, not inside it), vector sidecar as an in-repo
@@ -58,12 +57,12 @@ engine — domains are packages on top.
 | CAS | `UpdateCAS`, `CreateOnly`, `UpdateCASWithRetry`, `PutAutoKey` | `cas.go` |
 | Seam buckets | `registry` / `delivery_queue` / `idempotency` buckets: upsert, scan, enqueue, claim (`ErrCASConflict` on conflict) | `seam.go` |
 | Bench | `bench` (single `hashmap` backend) | `cmd/gneiss` |
-| Typed records | Deterministic CBOR record envelopes with schema-version migrations | `records/` |
+| Typed records | Deterministic CBOR record envelopes with versioned schema migrations | `records/` |
 | Declarative indexes | Secondary indexes declared per record type, maintained in-Tx | `index/` |
 | Chunks | Content-addressed chunks with referrer refcount and GC | `chunks/` |
 | History | Per-record history with chunk manifest and expiry sweep | `history/` |
 | TTL policy | Per-key expiry sidecars with explicit batched sweep | `ttl.go` |
-| Query builder | Composable `Find`/`Where`/`OrderBy`/`Limit` scans over indexes and FTS | `query.go` |
+| Query builder | Composable `Find`/`WhereIndex`/`WhereFTS`/`OrderByKey`/`Limit` scans over indexes and FTS | `query.go` |
 | Vector sidecar | `Index`/`Search`/`Rebuild` over a versioned on-disk store, per-handle `Pin` snapshots | `vector/` |
 | SQLite import (W14) | SQLite/Limbo dump import harness over records, chunks, history, and vectors | `internal/importsqlite/w14.go` |
 | WAL sidecar | `<db>.wal` commit log; explicit `CheckpointWAL` / `CheckpointIfNeeded` — normal commits never auto-checkpoint | `db.go`, `internal/wal/wal.go` |
@@ -78,6 +77,7 @@ engine — domains are packages on top.
 | [CLI manual](cmd/gneiss/README.md) | Every `gneiss` command, with usage and examples |
 | [Contributing](CONTRIBUTING.md) | Build/test commands, PR flow, documentation rules |
 | [Versioning](VERSIONING.md) | SemVer 2.x rules and declared scope lines |
+| [Code of Conduct](code-of-conduct.md) | Community standards and how to report concerns |
 | [Changelog](CHANGELOG/) | One file per release |
 | [API reference](https://pkg.go.dev/github.com/Seinra/gneiss/v2) | Generated Go API documentation |
 
