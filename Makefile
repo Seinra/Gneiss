@@ -53,7 +53,7 @@ coverage:
 		-coverprofile cover.out -covermode atomic
 
 .PHONY: docs-links
-	docs-links:
+docs-links:
 	python3 scripts/check-doc-links.py
 
 .PHONY: quickstart-check
