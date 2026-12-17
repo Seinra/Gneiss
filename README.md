@@ -1,12 +1,7 @@
 Gneiss
 =====
 
-[![Go Report Card](https://goreportcard.com/badge/github.com/Seinra/gneiss/v2?style=flat-square)](https://goreportcard.com/report/github.com/Seinra/gneiss/v2)
-[![Go Reference](https://pkg.go.dev/github.com/Seinra/gneiss/v2.svg)](https://pkg.go.dev/github.com/Seinra/gneiss/v2)
-[![Releases](https://img.shields.io/github/release/Seinra/Gneiss/all.svg?style=flat-square)](https://github.com/Seinra/Gneiss/releases)
-[![LICENSE](https://img.shields.io/github/license/Seinra/Gneiss.svg?style=flat-square)](https://github.com/Seinra/Gneiss/blob/main/LICENSE)
-
-Gneiss is an **embedded knowledge substrate for agents**: a durable,
+Gneiss **aims to be an embedded knowledge substrate for agents**: a durable,
 queryable source of truth that lives inside your process. Its identity has
 two layers that never break each other:
 
@@ -19,8 +14,9 @@ two layers that never break each other:
 
 Gneiss is **never a server database**: no network, no cluster, no RPC.
 It embeds into agents and MCP servers as a library, with all data access
-going through the host process. There is one data file, one writer at a
-time, and as many concurrent readers as you need.
+going through the host process. There is one data file plus a WAL sidecar
+written on every commit, one writer at a time, and as many concurrent
+readers as you need.
 
 Architectural lineage: Gneiss descends from [bbolt][bbolt-upstream] (itself
 a port of [Bolt][bolt], inspired by [LMDB][lmdb]) — B+tree, ACID, MVCC
@@ -33,22 +29,24 @@ with a single writer and multiple lock-free readers.
 ## Project Status
 
 The on-disk format is stable and the API is fixed within major versions.
-Full unit test coverage and randomized black-box testing are used to ensure
+Unit tests and randomized black-box testing are used to ensure
 database consistency and thread safety.
 
 ## Project versioning
 
-Gneiss uses [semantic versioning](http://semver.org).
+Gneiss uses [semantic versioning](https://semver.org).
 API should not change between patch and minor releases.
 New minor versions may add additional features to the API.
-New major versions may remove previously exported API (v2.0.0 removed the
-array freelist backend; see `CHANGELOG/CHANGELOG-2.0.md`).
+New major versions may remove previously exported API (v2.0.2 superseded the
+retracted v2.0.0/v2.0.1 tags and shipped the array freelist backend removal
+as BREAKING; see [CHANGELOG/CHANGELOG-2.0.2.md](CHANGELOG/CHANGELOG-2.0.2.md)).
 
 ## Gneiss (this fork)
 
-Private fork of bbolt: same on-disk format (v1 readers ignore new
-buckets), plus evolved Go APIs (v2.0.0 removed the array freelist backend;
-see `CHANGELOG/CHANGELOG-2.0.md`). Behavior is pinned by `seam_test.go`,
+Fork of bbolt: same on-disk format (v1 readers ignore new
+buckets), plus evolved Go APIs (v2.0.2 superseded the retracted
+v2.0.0/v2.0.1 tags and shipped the array freelist backend removal as
+BREAKING; see [CHANGELOG/CHANGELOG-2.0.2.md](CHANGELOG/CHANGELOG-2.0.2.md)). Behavior is pinned by `seam_test.go`,
 `e2_test.go`, `cas_test.go` and the `BBOLT_VERIFY=all` suite (single `hashmap` backend).
 
 Core identity: single-writer ACID primary, replaceable derived indexes
@@ -58,14 +56,26 @@ engine — domains are packages on top.
 
 | Area | What | Source |
 | --- | --- | --- |
-| E2 API v2 | Context-aware Tx, `SeekPrefix`/`All` iterators, FTS index, `PutAndIndex` | `e2.go` |
+| E2 API v2 | Context-aware Tx, `SeekPrefix`/`All` iterators, FTS search builder (`FTSSearchQ`), `PutAndIndex` | `e2.go` |
+| FTS index | Positional FTS index and postings, `CreateFTSIndex` | `fts.go` |
 | CAS | `UpdateCAS`, `CreateOnly`, `UpdateCASWithRetry`, `PutAutoKey` | `cas.go` |
 | Seam buckets | `registry` / `delivery_queue` / `idempotency` buckets: upsert, scan, enqueue, claim (`ErrCASConflict` on conflict) | `seam.go` |
 | Bench | `bench` (single `hashmap` backend) | `cmd/gneiss` |
-| WAL sidecar | `<db>.wal` commit log; explicit `CheckpointWAL` / `CheckpointIfNeeded`, never automatic | `db.go`, `internal/wal/wal.go` |
+| Typed records | Deterministic CBOR record envelopes with schema-version migrations | `records/` |
+| Declarative indexes | Secondary indexes declared per record type, maintained in-Tx | `index/` |
+| Chunks | Content-addressed chunks with referrer refcount and GC | `chunks/` |
+| History | Per-record history with chunk manifest and expiry sweep | `history/` |
+| TTL policy | Per-key expiry sidecars with explicit batched sweep | `ttl.go` |
+| Query builder | Composable `Find`/`Where`/`OrderBy`/`Limit` scans over indexes and FTS | `query.go` |
+| Vector sidecar | `Index`/`Search`/`Rebuild` over a versioned on-disk store, per-handle `Pin` snapshots | `vector/` |
+| SQLite import (W14) | SQLite/Limbo dump import harness over records, chunks, history, and vectors | `internal/importsqlite/w14.go` |
+| WAL sidecar | `<db>.wal` commit log; explicit `CheckpointWAL` / `CheckpointIfNeeded` — normal commits never auto-checkpoint | `db.go`, `internal/wal/wal.go` |
 
 ## Table of Contents
 
+- [Project Status](#project-status)
+- [Project versioning](#project-versioning)
+- [Gneiss (this fork)](#gneiss-this-fork)
 - [Getting Started](#getting-started)
   - [Installing](#installing)
   - [Importing Gneiss](#importing-gneiss)
@@ -98,7 +108,7 @@ engine — domains are packages on top.
 
 ### Installing
 
-To start using `gneiss`, install Go and run `go get`:
+You need Go 1.27 or newer. To start using `gneiss`, install Go 1.27+ and run `go get`:
 ```sh
 $ go get github.com/Seinra/gneiss/v2@latest
 ```
@@ -122,9 +132,9 @@ $ go install github.com/Seinra/gneiss/v2/cmd/gneiss@latest
 To use Gneiss as an embedded key-value store, import as:
 
 ```go
-import bolt "github.com/Seinra/gneiss/v2"
+import "github.com/Seinra/gneiss/v2"
 
-db, err := bolt.Open(path, 0600, nil)
+db, err := gneiss.Open(path, 0600, nil)
 if err != nil {
   return err
 }
@@ -137,7 +147,7 @@ defer db.Close()
 The top-level object in Gneiss is a `DB`. It is represented as a single file on
 your disk and represents a consistent snapshot of your data.
 
-To open your database, simply use the `bolt.Open()` function:
+To open your database, simply use the `gneiss.Open()` function:
 
 ```go
 package main
@@ -145,13 +155,13 @@ package main
 import (
 	"log"
 
-	bolt "github.com/Seinra/gneiss/v2"
+	"github.com/Seinra/gneiss/v2"
 )
 
 func main() {
 	// Open the my.db data file in your current directory.
 	// It will be created if it doesn't exist.
-	db, err := bolt.Open("my.db", 0600, nil)
+	db, err := gneiss.Open("my.db", 0600, nil)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -167,7 +177,7 @@ database will cause it to hang until the other process closes it. To prevent
 an indefinite wait you can pass a timeout option to the `Open()` function:
 
 ```go
-db, err := bolt.Open("my.db", 0600, &bolt.Options{Timeout: 1 * time.Second})
+db, err := gneiss.Open("my.db", 0600, &gneiss.Options{Timeout: 1 * time.Second})
 ```
 
 
@@ -194,7 +204,7 @@ its resources.
 To start a read-write transaction, you can use the `DB.Update()` function:
 
 ```go
-err := db.Update(func(tx *bolt.Tx) error {
+err := db.Update(func(tx *gneiss.Tx) error {
 	...
 	return nil
 })
@@ -215,7 +225,7 @@ it will be passed through.
 To start a read-only transaction, you can use the `DB.View()` function:
 
 ```go
-err := db.View(func(tx *bolt.Tx) error {
+err := db.View(func(tx *gneiss.Tx) error {
 	...
 	return nil
 })
@@ -234,7 +244,7 @@ can be minimized by combining multiple updates with the `DB.Batch()`
 function:
 
 ```go
-err := db.Batch(func(tx *bolt.Tx) error {
+err := db.Batch(func(tx *gneiss.Tx) error {
 	...
 	return nil
 })
@@ -254,7 +264,7 @@ set variables in the enclosing scope:
 
 ```go
 var id uint64
-err := db.Batch(func(tx *bolt.Tx) error {
+err := db.Batch(func(tx *gneiss.Tx) error {
 	// Find last key in bucket, decode as bigendian uint64, increment
 	// by one, encode back to []byte, and add new key.
 	...
@@ -264,7 +274,7 @@ err := db.Batch(func(tx *bolt.Tx) error {
 if err != nil {
 	return ...
 }
-fmt.Println("Allocated ID %d", id)
+fmt.Printf("Allocated ID %d\n", id)
 ```
 
 In Gneiss, batched commits still go through the WAL sidecar like any other
@@ -315,7 +325,7 @@ bucket must be unique. You can create a bucket using the `Tx.CreateBucket()`
 function:
 
 ```go
-db.Update(func(tx *bolt.Tx) error {
+db.Update(func(tx *gneiss.Tx) error {
 	b, err := tx.CreateBucket([]byte("MyBucket"))
 	if err != nil {
 		return fmt.Errorf("create bucket: %s", err)
@@ -326,7 +336,7 @@ db.Update(func(tx *bolt.Tx) error {
 
 You can retrieve an existing bucket using the `Tx.Bucket()` function:
 ```go
-db.Update(func(tx *bolt.Tx) error {
+db.Update(func(tx *gneiss.Tx) error {
 	b := tx.Bucket([]byte("MyBucket"))
 	if b == nil {
 		return errors.New("bucket does not exist")
@@ -347,7 +357,7 @@ To delete a bucket, simply call the `Tx.DeleteBucket()` function.
 To save a key/value pair to a bucket, use the `Bucket.Put()` function:
 
 ```go
-db.Update(func(tx *bolt.Tx) error {
+db.Update(func(tx *gneiss.Tx) error {
 	b := tx.Bucket([]byte("MyBucket"))
 	err := b.Put([]byte("answer"), []byte("42"))
 	return err
@@ -358,7 +368,7 @@ This will set the value of the `"answer"` key to `"42"` in the `MyBucket`
 bucket. To retrieve this value, we can use the `Bucket.Get()` function:
 
 ```go
-db.View(func(tx *bolt.Tx) error {
+db.View(func(tx *gneiss.Tx) error {
 	b := tx.Bucket([]byte("MyBucket"))
 	v := b.Get([]byte("answer"))
 	fmt.Printf("The answer is: %s\n", v)
@@ -375,7 +385,7 @@ set to a key which is different than the key not existing.
 Use the `Bucket.Delete()` function to delete a key from the bucket:
 
 ```go
-db.Update(func (tx *bolt.Tx) error {
+db.Update(func (tx *gneiss.Tx) error {
     b := tx.Bucket([]byte("MyBucket"))
     err := b.Delete([]byte("answer"))
     return err
@@ -390,12 +400,13 @@ then you must use `copy()` to copy it to another byte slice.
 ### Autoincrementing integer for the bucket
 By using the `NextSequence()` function, you can let Gneiss determine a sequence
 which can be used as the unique identifier for your key/value pairs. See the
-example below.
+example below. This is a sketch: `Store`, `User`, and helpers such as `itob`
+are your own types that you define.
 
 ```go
 // CreateUser saves u to the store. The new user ID is set on u once the data is persisted.
 func (s *Store) CreateUser(u *User) error {
-    return s.db.Update(func(tx *bolt.Tx) error {
+    return s.db.Update(func(tx *gneiss.Tx) error {
         // Retrieve the users bucket.
         // This should be created when the DB is first opened.
         b := tx.Bucket([]byte("users"))
@@ -437,7 +448,7 @@ iteration over these keys extremely fast. To iterate over keys we'll use a
 `Cursor`:
 
 ```go
-db.View(func(tx *bolt.Tx) error {
+db.View(func(tx *gneiss.Tx) error {
 	// Assume bucket exists and has keys
 	b := tx.Bucket([]byte("MyBucket"))
 
@@ -484,7 +495,7 @@ To iterate over a key prefix, combine `Seek()` with `bytes.HasPrefix()` — or,
 in Gneiss code, use the `Bucket.SeekPrefix()` iterator (`e2.go`):
 
 ```go
-db.View(func(tx *bolt.Tx) error {
+db.View(func(tx *gneiss.Tx) error {
 	// Assume bucket exists and has keys
 	c := tx.Bucket([]byte("MyBucket")).Cursor()
 
@@ -504,7 +515,7 @@ use a sortable time encoding such as RFC3339 then you can query a specific
 date range like this:
 
 ```go
-db.View(func(tx *bolt.Tx) error {
+db.View(func(tx *gneiss.Tx) error {
 	// Assume our events bucket exists and has RFC3339 encoded time keys.
 	c := tx.Bucket([]byte("Events")).Cursor()
 
@@ -530,7 +541,7 @@ You can also use the function `ForEach()` if you know you'll be iterating over
 all the keys in a bucket (or `Bucket.All()` for a Gneiss iterator, `e2.go`):
 
 ```go
-db.View(func(tx *bolt.Tx) error {
+db.View(func(tx *gneiss.Tx) error {
 	// Assume bucket exists and has keys
 	b := tx.Bucket([]byte("MyBucket"))
 
@@ -579,7 +590,7 @@ do database backups:
 
 ```go
 func BackupHandleFunc(w http.ResponseWriter, req *http.Request) {
-	err := db.View(func(tx *bolt.Tx) error {
+	err := db.View(func(tx *gneiss.Tx) error {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", `attachment; filename="my.db"`)
 		w.Header().Set("Content-Length", strconv.Itoa(int(tx.Size())))
@@ -625,28 +636,32 @@ Gneiss does not ship automatic incremental backup; you assemble it from these
 primitives:
 
 1. Take a baseline with `db.View` + `tx.CopyFile(baseline, mode)`.
-2. Retain the WAL sidecar (`<db>.wal`): do NOT call `CheckpointWAL` until the
-   delta is safely copied — checkpointing discards the prefix you need.
-3. Copy the WAL delta alongside the baseline.
-4. On restore, replay with `wal.ReadCommitted` + `wal.ApplyCommitted`
-   (`internal/wal/wal.go`), or reopen the database with the baseline and its
-   WAL present so replay happens on open.
+2. Retain the WAL sidecar (`<db>.wal`): copy the `.wal` file alongside the
+   baseline, and do NOT call `CheckpointWAL` until the delta is safely
+   copied — checkpointing discards the prefix you need.
+3. On restore, keep the `<db>.wal` sidecar beside the restored baseline
+   database file and simply reopen the database: replay happens on open.
+   Copy the WAL before closing the original database, because a clean
+   `Close` removes the `.wal` sidecar. A missing or mispaired `.wal`
+   replays nothing. (Replay itself uses internal helpers that are not
+   importable; keeping the sidecar beside the baseline is the public
+   restore path.)
 
 - [ ] Baseline and WAL delta cover the same point in time.
 - [ ] No `CheckpointWAL` ran between the baseline and the delta copy.
-- [ ] Restore replays committed records instead of concatenating raw files.
+- [ ] Restore keeps `<db>.wal` beside the baseline and reopens it, instead of concatenating raw files.
 
 #### WAL checkpoint discipline
 
 The WAL sidecar accepts at most 1 GiB of untrusted bytes
-(`internal/wal/wal.go`); `Truncate` keeps files far below that. The library
-never checkpoints on its own — poll on your own schedule with
+(`internal/wal/wal.go`); `Truncate` keeps files far below that. Normal
+commits never auto-checkpoint — poll on your own schedule with
 `db.CheckpointIfNeeded(threshold)` (production guidance: 256 MiB threshold)
 or call `db.CheckpointWAL()` directly when your schedule allows. Call either
 with no active write transaction. (`NeedsCheckpoint` itself lives on the
 internal `wal.Writer`; outside `internal/wal`, use the `DB`-level helpers.)
 
-- [ ] You checkpoint on your own schedule; nothing on the commit hot path does it for you.
+- [ ] You checkpoint on your own schedule; normal commits do not do it for you (the `WithNoSyncWindow` / `BulkPutNoSync` epilogues call `CheckpointWAL` as their mandatory final step).
 - [ ] `CheckpointWAL` runs with no active write transaction (it fails closed otherwise).
 - [ ] `CheckpointWAL` never races vacuum: serialize the two by contract — a checkpoint racing vacuum fails closed while the vacuum probe transaction is installed.
 
@@ -655,7 +670,7 @@ internal `wal.Writer`; outside `internal/wal`, use the `DB`-level helpers.)
 | Option | Default | Effect |
 |--------|---------|--------|
 | `MaxSize` | `0` (no limit) | Refuses growth past this data-file size with an error instead of growing. |
-| `NoSync` | `false` | Skips every fsync — data file and WAL sidecar alike. Unsafe: use only when you can replay or rebuild after a crash. |
+| `NoSync` | `false` | **Deprecated.** Skips every fsync — data file and WAL sidecar alike. Unsafe: use only when you can replay or rebuild after a crash. Prefer `WithNoSyncWindow` / `BulkPutNoSync`, which sync before returning. |
 | `InitialMmapSize` | `0` | Floor for the initial mapping. Read transactions stop blocking the writer once it is large enough to hold the mapping. |
 
 Windows rule: on Windows the file is truncated to the mapping size at open
@@ -677,7 +692,8 @@ performs so you can better understand what's going on. Grab a snapshot with
 ```go
 prev := db.Stats()
 // ... work ...
-diff := db.Stats().Sub(&prev)
+cur := db.Stats()
+diff := cur.Sub(&prev)
 json.NewEncoder(os.Stderr).Encode(diff)
 ```
 
@@ -693,7 +709,7 @@ allow multiple processes to read from the database, but it will block any
 processes from opening the database in read-write mode.
 
 ```go
-db, err := bolt.Open("my.db", 0600, &bolt.Options{ReadOnly: true})
+db, err := gneiss.Open("my.db", 0600, &gneiss.Options{ReadOnly: true})
 if err != nil {
 	log.Fatal(err)
 }
@@ -708,8 +724,8 @@ Here are a few things to note when evaluating and using it:
 * Gneiss is good for read intensive workloads. Sequential write performance is
   also fast but random writes can be slow. Use `DB.Batch()` to group
   concurrent writers; the WAL sidecar already journals every commit, and
-  `CheckpointIfNeeded` bounds its growth — there is no separate write-ahead
-  log to add.
+  `CheckpointIfNeeded` bounds its growth — Gneiss ships that write-ahead
+  log itself, so there is no separate one for you to add or run.
 
 * Gneiss uses a B+tree internally so there can be a lot of random page access.
   SSDs provide a significant performance boost over spinning disks.
@@ -768,10 +784,12 @@ Here are a few things to note when evaluating and using it:
   cursor may automatically move to the next position if present. When users
   call `c.Next()` after removing a key, it may skip one key/value pair.
 
-* `DB.NoSync` governs both files: with it on, every commit that returns `nil`
-  can still be lost on crash — including the WAL sidecar fsync. Keep `NoSync`
-  off and use `DB.Batch()` or `DB.BulkPut` for speed; reach for `NoSync` only
-  when you can replay or rebuild after a crash.
+* `DB.NoSync` (**Deprecated**) governs both files: with it on, every commit
+  that returns `nil` can still be lost on crash — including the WAL sidecar
+  fsync. Keep `NoSync` off and use `DB.Batch()` or `DB.BulkPut` for speed;
+  for a bounded fast window use `WithNoSyncWindow` / `BulkPutNoSync`, which
+  sync before returning `nil`. Reach for global `NoSync` only when you can
+  replay or rebuild after a crash.
 
 
 ## Reading the Source
@@ -800,15 +818,19 @@ Core entry points (the primary — never broken apart):
 - `Cursor` (`cursor.go`) — Traverses the B+tree of on-disk pages or in-memory
   nodes: `First`/`Last`/`Seek`/`Next`/`Prev`, transparent to the caller.
 
-- `Tx.Commit()` (`tx.go`) — Flushes dirty nodes in two phases: data pages
-  plus `fsync`, then a checksummed meta page plus `fsync`, so a crash can
-  never promote a half-written page.
+- `Tx.Commit()` (`tx.go`) — Flushes dirty nodes in durability order: data
+  pages, then the WAL record plus `fsync`, then a checksummed meta page
+  plus `fsync`, so a crash can never promote a half-written page. When the
+  WAL sidecar is active the data-file `fdatasync` is skipped, because the
+  WAL `fsync` makes the page images durable and the meta `fsync` flushes
+  the same file's data pages.
 
 Gneiss derivation layer (replaceable without migrating the truth):
 
 - `e2.go` — Context-aware transactions (`UpdateContext`/`ViewContext`/
-  `BatchContext`), `SeekPrefix`/`All` iterators, positional FTS index with
-  query builder (`FTSSearchQ`), `PutAndIndex`, CAS-merge helpers.
+  `BatchContext`), `SeekPrefix`/`All` iterators, the FTS search builder
+  (`FTSSearchQ`), `PutAndIndex`, CAS-merge helpers. The FTS index itself
+  (creation and postings) lives in `fts.go`.
 
 - `cas.go` — Compare-and-swap primitives: `UpdateCAS`, `CreateOnly`,
   `UpdateCASWithRetry`, `PutAutoKey`.
@@ -820,6 +842,30 @@ Gneiss derivation layer (replaceable without migrating the truth):
 - WAL (`internal/wal/wal.go`, `db.go`) — The commit journal beside the data
   file: `ReadCommitted`/`ApplyCommitted` replay, explicit `CheckpointWAL` /
   `CheckpointIfNeeded`, 1 GiB untrusted-bytes cap.
+
+- `records/` — Typed records: deterministic CBOR envelopes, record keys,
+  and `schema_version` migrations.
+
+- `index/` — Declarative secondary indexes over typed records, declared
+  per type and maintained in-Tx.
+
+- `chunks/` — Content-addressed chunk storage with referrer refcount and
+  explicit garbage collection.
+
+- `history/` — Per-record history with chunk manifests and a caller-driven
+  expiry sweep.
+
+- `ttl.go` — TTL policy: per-key expiry sidecars, passive live reads, and
+  an explicit batched sweep (no background goroutine).
+
+- `query.go` — Composable query builder (`Find`/`Where`/`OrderBy`/`Limit`)
+  over secondary indexes and FTS.
+
+- `vector/` — Vector sidecar: `Index`/`Search`/`Rebuild` over a versioned,
+  signed on-disk store with per-handle `Pin` snapshots.
+
+- `internal/importsqlite/w14.go` — W14 real-corpus harness converting
+  SQLite/Limbo dumps into records, chunks, history, and vectors.
 
 - `bench` (`cmd/gneiss`) — Single-`hashmap`-backend benchmark harness for
   measuring the substrate before changing it.

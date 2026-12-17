@@ -1,5 +1,7 @@
 Note that we start to track changes starting from v1.3.7.
 
+> Inherited etcd bbolt history — these entries are not Gneiss releases; the Gneiss track is 2.x (see `VERSIONING.md`).
+
 <hr>
 
 ## v1.3.13(TBD)
