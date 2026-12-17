@@ -1,6 +1,8 @@
 
 <hr>
 
+> Inherited etcd bbolt history — these entries are not Gneiss releases; the Gneiss track is 2.x (see `VERSIONING.md`).
+
 ## v1.6.0(TBD)
 
 ### BoltDB
