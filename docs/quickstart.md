@@ -1,9 +1,9 @@
 # Gneiss quickstart
 
-Gneiss is an embedded key/value store that runs inside your Go process:
-one writer, many concurrent readers, ACID transactions. This page takes
-you from an empty directory to a database file you can open, write to,
-and read back.
+This page is the canonical getting-started path for the Gneiss Go
+library: prerequisites, install, and one runnable program. For the full
+manual (transactions, buckets, backups, tuning), see the
+[README](../README.md).
 
 ## Prerequisites
 
@@ -14,6 +14,19 @@ and read back.
 ```sh
 go get github.com/Seinra/gneiss/v2@latest
 ```
+
+This retrieves the library and updates your `go.mod` and `go.sum` files.
+
+### Pin a version
+
+For reproducible builds, pin an exact release instead of `@latest`:
+
+```sh
+go get github.com/Seinra/gneiss/v2@v2.3.0
+```
+
+The module path is lowercase `gneiss` with the `/v2` major-version suffix;
+the package name is also `gneiss`, so no import alias is needed.
 
 ## Run a small program
 
@@ -76,9 +89,8 @@ Expected output:
 The answer is: 42
 ```
 
-Open creates the database file if it does not exist yet and exclusively
-locks it while your process holds it, so a second read-write process
-opening the same file waits until the first one closes it.
+File locking and open options are covered in
+[Opening a database](../README.md#opening-a-database).
 
 ## What to read next
 

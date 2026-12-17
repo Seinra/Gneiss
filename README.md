@@ -26,6 +26,8 @@ with a single writer and multiple lock-free readers.
 [bolt]: https://github.com/boltdb/bolt
 [lmdb]: https://www.symas.com/symas-embedded-database-lmdb
 
+**New here? Start with the [Quickstart](docs/quickstart.md), then come back here for the full manual.**
+
 ## Project Status
 
 The on-disk format is stable and the API is fixed within major versions.
@@ -108,12 +110,15 @@ engine — domains are packages on top.
 
 ### Installing
 
-You need Go 1.27 or newer. To start using `gneiss`, install Go 1.27+ and run `go get`:
+To start using `gneiss` as a library:
+
 ```sh
 $ go get github.com/Seinra/gneiss/v2@latest
 ```
 
-This will retrieve the library and update your `go.mod` and `go.sum` files.
+Prerequisites, version pinning, and a runnable first program live in the
+[Quickstart](docs/quickstart.md) — that page is the canonical getting-started
+path; this README is the full manual.
 
 To run the command line utility, execute:
 ```sh
@@ -147,28 +152,13 @@ defer db.Close()
 The top-level object in Gneiss is a `DB`. It is represented as a single file on
 your disk and represents a consistent snapshot of your data.
 
-To open your database, simply use the `gneiss.Open()` function:
+To open your database, use the `gneiss.Open()` function. The
+[Quickstart](docs/quickstart.md#run-a-small-program) shows a complete
+`package main` program (open, create a bucket, store, read back, expected
+output); the opening call itself is:
 
 ```go
-package main
-
-import (
-	"log"
-
-	"github.com/Seinra/gneiss/v2"
-)
-
-func main() {
-	// Open the my.db data file in your current directory.
-	// It will be created if it doesn't exist.
-	db, err := gneiss.Open("my.db", 0600, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer db.Close()
-
-	...
-}
+db, err := gneiss.Open("my.db", 0600, nil)
 ```
 
 Please note that Gneiss obtains a file lock on the data file so multiple processes
