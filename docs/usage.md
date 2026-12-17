@@ -3,6 +3,21 @@
 This is the programming guide for the Gneiss library: opening a database, transactions, buckets, backups, and tuning.
 For prerequisites, install, and a runnable first program, see the [Quickstart](quickstart.md); for identity and project status, see the [README](../README.md).
 
+## Contents
+
+- [Importing Gneiss](#importing-gneiss)
+- [Opening a database](#opening-a-database)
+- [Transactions](#transactions)
+- [Using buckets](#using-buckets)
+- [Using key/value pairs](#using-keyvalue-pairs)
+- [Autoincrementing integer for the bucket](#autoincrementing-integer-for-the-bucket)
+- [Iterating over keys](#iterating-over-keys)
+- [Nested buckets](#nested-buckets)
+- [Database backups](#database-backups)
+- [Statistics](#statistics)
+- [Read-Only Mode](#read-only-mode)
+- [Caveats & Limitations](#caveats--limitations)
+
 ## Importing Gneiss
 
 To use Gneiss as an embedded key-value store, import as:
@@ -424,6 +439,8 @@ slice.
 You can also store a bucket in a key to create nested buckets. The API is the
 same as the bucket management API on the `DB` object:
 
+Fragment (full signatures on [pkg.go.dev](https://pkg.go.dev/github.com/Seinra/gneiss/v2#Bucket)):
+
 ```go
 func (*Bucket) CreateBucket(key []byte) (*Bucket, error)
 func (*Bucket) CreateBucketIfNotExists(key []byte) (*Bucket, error)
@@ -549,6 +566,8 @@ file.
 The database keeps a running count of many of the internal operations it
 performs so you can better understand what's going on. Grab a snapshot with
 `db.Stats()` and diff two points in time to see what happened in between:
+
+Fragment (imports and `Open` omitted; full signatures on [pkg.go.dev](https://pkg.go.dev/github.com/Seinra/gneiss/v2#DB.Stats)):
 
 ```go
 prev := db.Stats()
