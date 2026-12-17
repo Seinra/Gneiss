@@ -105,7 +105,7 @@ Page Size: 4096
 
 ### buckets
 
-`buckets` print a list of buckets of Gneiss database is currently having. Find more information on buckets in [Using buckets](../../README.md#using-buckets) in the root README.
+`buckets` print a list of buckets of Gneiss database is currently having. Find more information on buckets in [Using buckets](../../docs/usage.md#using-buckets) in the Usage guide.
 
 Usage:
 ```
@@ -582,9 +582,9 @@ $ gneiss import-sqlite -o ~/imported.db ~/dump.sql
 
 ### Backup
 
-For backup recipes, see [Hot full backup](../../README.md#hot-full-backup)
-and [WAL checkpoint discipline](../../README.md#wal-checkpoint-discipline)
-in the root README. In short: take a consistent copy inside a read
+For backup recipes, see [Hot full backup](../../docs/usage.md#hot-full-backup)
+and [WAL checkpoint discipline](../../docs/usage.md#wal-checkpoint-discipline)
+in the Usage guide. In short: take a consistent copy inside a read
 transaction (`tx.WriteTo` / `tx.CopyFile`, or `compact` above), and bound
 WAL growth on your own schedule with `CheckpointIfNeeded` /
 `CheckpointWAL` — normal commits never auto-checkpoint.

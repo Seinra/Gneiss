@@ -3,7 +3,7 @@
 This page is the canonical getting-started path for the Gneiss Go
 library: prerequisites, install, and one runnable program. For the full
 manual (transactions, buckets, backups, tuning), see the
-[README](../README.md).
+[Usage guide](usage.md).
 
 ## Prerequisites
 
@@ -90,13 +90,13 @@ The answer is: 42
 ```
 
 File locking and open options are covered in
-[Opening a database](../README.md#opening-a-database).
+[Opening a database](usage.md#opening-a-database).
 
 ## What to read next
 
-- [Transactions](../README.md#transactions) — read-write, read-only, and
+- [Transactions](usage.md#transactions) — read-write, read-only, and
   batch transactions, and managing them manually.
-- [Using buckets](../README.md#using-buckets) — creating, retrieving, and
+- [Using buckets](usage.md#using-buckets) — creating, retrieving, and
   deleting buckets, and storing key/value pairs in them.
-- [WAL checkpoint discipline](../README.md#wal-checkpoint-discipline) —
+- [WAL checkpoint discipline](usage.md#wal-checkpoint-discipline) —
   how the write-ahead log sidecar grows and how you bound it.
