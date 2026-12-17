@@ -27,8 +27,8 @@ The owner declares one scope line per MINOR before its first tag. Open:
 - `2.3`: substrate primitives — typed records, declarative indexes in-Tx,
   chunks + refcount, per-record history, TTL policy, positional FTS,
   query builder, vector sidecar + W14. Anything outside that list opens
-  `2.4`. Owner-ratified 2026-12-17; first tag `v2.3.0` prepared in the
-  working tree, not yet cut.
+  `2.4`. Owner-ratified 2026-12-17; tagged `v2.3.0` (GitHub release
+  with windows/amd64 binary + `SHA256SUMS.txt`).
 
 ## Single source of truth
 
@@ -70,14 +70,18 @@ as follow-up, never snuck into this change.
 
 ## Standing record (living checklist)
 
-Pending release = **v2.3.0** (first substrate line; nothing cut yet).
+Current release = **v2.3.0** (first substrate line; tagged 2026-12-17,
+GitHub release published).
 
 - [x] Owner ratifies the `2.3` scope line proposed above.
   Owner-ratified 2026-12-17.
-- [ ] Release commit: `version.go` bump +
-  `CHANGELOG/CHANGELOG-2.3.0.md` (prepared in the working tree
-  2026-12-17; commit pending owner OK).
-- [ ] `main` equals the reviewed SHA (no extra commits in between).
-- [ ] Tag `v2.3.0` on that SHA + push the tag.
-- [ ] GitHub release: binaries + `SHA256SUMS.txt`, hashes read back.
-- [ ] Announce the URL+sha.
+- [x] Release commit: `version.go` bump +
+  `CHANGELOG/CHANGELOG-2.3.0.md` (merged via PR #86, merge commit
+  `8e7384c`).
+- [x] `main` equals the reviewed SHA (no extra commits in between).
+- [x] Tag `v2.3.0` on that SHA + push the tag.
+- [x] GitHub release: binaries + `SHA256SUMS.txt`, hashes read back
+  (asset digests verified against the locally built binary).
+- [x] Announce the URL+sha
+  (https://github.com/Seinra/Gneiss/releases/tag/v2.3.0;
+  `gneiss.exe` sha256:88b917beff864d4d40860c4f75af937a1f166d68916ef4487dbc2391b00d77c7).
