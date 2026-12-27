@@ -535,3 +535,132 @@ func TestExactlyAtLimitAccepted(t *testing.T) {
 	require.Equal(t, []edges.Edge{edge}, edgesOut(t, db, namespace, atLimit))
 	require.Equal(t, []edges.Edge{edge}, edgesIn(t, db, namespace, "b"))
 }
+
+// Advisory R3-corrupt-sibling: Put/Delete resolve identity by
+// decoding every sibling sharing the From value; a corrupt sibling
+// must fail those mutating paths closed, writing nothing.
+func TestCorruptSiblingBlocksPutAndDelete(t *testing.T) {
+	db := edgesOpenDB(t)
+	namespace := "edge-corrupt-sibling"
+	edgesRegister(t, namespace)
+	edgesPut(t, db, namespace, edges.Edge{From: "a", To: "b", Type: "calls", Provenance: "keep"})
+	edgesPut(t, db, namespace, edges.Edge{From: "a", To: "c", Type: "imports", Provenance: "bad"})
+	var badKey []byte
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		seq, errSeek := tx.SeekRecordIndex([]byte(namespace), []byte(edges.IndexByTo), []byte("c"))
+		require.NoError(t, errSeek)
+		for k := range seq {
+			badKey = append([]byte(nil), k...)
+		}
+		return nil
+	}))
+	require.NotEmpty(t, badKey)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		rec, errGet := tx.GetRecord([]byte(namespace), badKey)
+		require.NoError(t, errGet)
+		rec.Data = []byte{0xff, 0x00}
+		raw, errMarshal := records.Marshal(rec)
+		require.NoError(t, errMarshal)
+		return tx.Bucket([]byte(namespace)).Put(badKey, raw)
+	}))
+	errPut := db.Update(func(tx *gneiss.Tx) error {
+		return edges.Put(tx, namespace, edges.Edge{From: "a", To: "d", Type: "calls"})
+	})
+	require.True(t, errors.Is(errPut, edges.ErrCorruptEdge), "put over corrupt sibling: got %v", errPut)
+	// findByTriple returns on first match in key order: the valid
+	// edge (created first) matches before the corrupt sibling is
+	// decoded, so deleting IT succeeds; the corrupt row remains.
+	errDelete := db.Update(func(tx *gneiss.Tx) error {
+		return edges.Delete(tx, namespace, "a", "b", "calls")
+	})
+	require.NoError(t, errDelete)
+	require.Equal(t, 1, edgesBucketCount(t, db, namespace), "only the corrupt sibling remains")
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		_, errSeek := edges.Out(tx, namespace, "a")
+		require.True(t, errors.Is(errSeek, edges.ErrCorruptEdge), "seek after delete: got %v", errSeek)
+		return nil
+	}))
+}
+
+// Advisory R3-handwritten-payload-tolerances: absent provenance
+// defaults to "", unknown extra keys are tolerated, mistyped or
+// missing identity fields are corrupt (fail at index maintenance).
+func TestHandwrittenPayloadTolerances(t *testing.T) {
+	db := edgesOpenDB(t)
+	namespace := "edge-handwritten"
+	edgesRegister(t, namespace)
+	seed := func(t *testing.T, payload map[string]any) error {
+		t.Helper()
+		raw, errEncode := records.EncodePayload(payload)
+		require.NoError(t, errEncode)
+		return db.Update(func(tx *gneiss.Tx) error {
+			_, errCreate := tx.CreateRecord(namespace, raw, nil)
+			return errCreate
+		})
+	}
+	require.NoError(t, seed(t, map[string]any{"from": "a", "to": "b", "type": "calls"}))
+	require.NoError(t, seed(t, map[string]any{"from": "a", "to": "c", "type": "imports", "provenance": "p", "extra_future_field": "x"}))
+	require.Equal(t, []edges.Edge{
+		{From: "a", To: "b", Type: "calls", Provenance: ""},
+		{From: "a", To: "c", Type: "imports", Provenance: "p"},
+	}, edgesOut(t, db, namespace, "a"))
+	errSeed := seed(t, map[string]any{"from": "a", "to": "d", "type": "calls", "provenance": 42})
+	require.True(t, errors.Is(errSeed, edges.ErrCorruptEdge), "mistyped provenance seed: got %v", errSeed)
+	errSeed = seed(t, map[string]any{"from": "a", "type": "calls"})
+	require.True(t, errors.Is(errSeed, edges.ErrCorruptEdge), "missing-to seed: got %v", errSeed)
+}
+
+// Advisory R3-history-replace-version: the history version appended
+// on replace carries the live row's Version and UpdatedAt.
+func TestHistoryReplaceVersionMatchesLive(t *testing.T) {
+	db := edgesOpenDB(t)
+	namespace := "edge-histver"
+	edgesRegister(t, namespace)
+	edgesPut(t, db, namespace, edges.Edge{From: "a", To: "b", Type: "calls", Provenance: "v1"})
+	edgesPut(t, db, namespace, edges.Edge{From: "a", To: "b", Type: "calls", Provenance: "v2"})
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		seq, errSeek := tx.SeekRecordIndex([]byte(namespace), []byte(edges.IndexByFrom), []byte("a"))
+		require.NoError(t, errSeek)
+		var live records.Record
+		found := false
+		for k := range seq {
+			rec, errGet := tx.GetRecord([]byte(namespace), append([]byte(nil), k...))
+			require.NoError(t, errGet)
+			live, found = rec, true
+		}
+		require.True(t, found)
+		latest, _, errLatest := history.Latest(tx, namespace, string(live.Key()))
+		require.NoError(t, errLatest)
+		require.Equal(t, live.Version, latest.Version, "history version must equal live version after replace")
+		require.True(t, live.UpdatedAt.Equal(latest.UpdatedAt), "history UpdatedAt %v != live %v", latest.UpdatedAt, live.UpdatedAt)
+		return nil
+	}))
+}
+
+// Advisory R3-oversized-seek: oversized value on a registered
+// namespace is the empty fast path; on an unregistered namespace
+// both empty and oversized values fail with ErrNoSuchIndex.
+func TestOversizedSeekPaths(t *testing.T) {
+	db := edgesOpenDB(t)
+	namespace := "edge-overseek"
+	edgesRegister(t, namespace)
+	big := strings.Repeat("x", gneiss.MaxKeySize+1)
+	require.Empty(t, edgesOut(t, db, namespace, big))
+	unregistered := "edge-overseek-unreg"
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		_, errEmpty := edges.Out(tx, unregistered, "")
+		require.True(t, errors.Is(errEmpty, index.ErrNoSuchIndex), "empty/unregistered: got %v", errEmpty)
+		_, errBig := edges.Out(tx, unregistered, big)
+		require.True(t, errors.Is(errBig, index.ErrNoSuchIndex), "oversize/unregistered: got %v", errBig)
+		return nil
+	}))
+}
+
+// Advisory R3-register-panic: Register panics on empty, reserved,
+// or oversized namespaces (setup-time programmer error).
+func TestRegisterPanicsOnBadNamespace(t *testing.T) {
+	require.Panics(t, func() { edges.Register("") })
+	require.Panics(t, func() { edges.Register(index.RootBucket) })
+	require.Panics(t, func() { edges.Register(records.SchemaBucketName) })
+	require.Panics(t, func() { edges.Register(strings.Repeat("n", gneiss.MaxKeySize+1)) })
+}
