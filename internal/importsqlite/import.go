@@ -47,6 +47,9 @@ func hasTableColumn(tb *Table, name string) bool {
 // --tx-max-size/--no-sync/--progress-interval live in the CLI; the
 // engine-relevant subset lives here).
 type ImportOptions struct {
+	// Dialect selects the input shape. Empty auto-detects sqlite vs
+	// turso from the first non-empty line of DumpPath (SQL-text legs
+	// only); the sqlrite dialects are explicit-only.
 	Dialect          Dialect
 	DumpPath         string
 	SchemaPath       string // required for sqlrite-csv / sqlrite-json
@@ -77,6 +80,9 @@ type LoadedTable struct {
 // LoadReport is the auditable outcome of Load: counts, skips, samples,
 // and the declared index inventory Reindex/Verify consume.
 type LoadReport struct {
+	// Dialect is the resolved dialect: the explicit one, or the
+	// auto-detected one when ImportOptions.Dialect was empty.
+	Dialect     Dialect
 	Tables      []LoadedTable
 	RowCounts   map[string]int64
 	Skipped     map[string]int64
@@ -90,9 +96,8 @@ type LoadReport struct {
 
 func (o *ImportOptions) normalized() ImportOptions {
 	out := *o
-	if out.Dialect == "" {
-		out.Dialect = DialectSQLite
-	}
+	// Dialect is deliberately not defaulted here: empty means
+	// auto-detect, which Load resolves by sniffing DumpPath.
 	if out.TxMaxSize == 0 {
 		out.TxMaxSize = DefaultTxMaxSize
 	}
@@ -232,6 +237,20 @@ func Load(db *gneiss.DB, opts ImportOptions) (*LoadReport, error) {
 	if _, err := os.Stat(o.DumpPath); err != nil {
 		return nil, fmt.Errorf("importsqlite: input %q: %v", o.DumpPath, err)
 	}
+	if o.Dialect == "" {
+		if o.SchemaPath != "" || o.Table != "" {
+			flag := "--schema"
+			if o.SchemaPath == "" {
+				flag = "--table"
+			}
+			return nil, fmt.Errorf("importsqlite: %s needs an explicit sqlrite dialect (empty --dialect auto-detects sqlite|turso only)", flag)
+		}
+		detected, err := sniffDialect(o.DumpPath)
+		if err != nil {
+			return nil, err
+		}
+		o.Dialect = detected
+	}
 	isSQL := o.Dialect == DialectSQLite || o.Dialect == DialectTurso
 	if !isSQL && o.Dialect != DialectSqlriteCSV && o.Dialect != DialectSqlriteJSON {
 		return nil, fmt.Errorf("importsqlite: unknown dialect %q", o.Dialect)
@@ -294,7 +313,7 @@ func Load(db *gneiss.DB, opts ImportOptions) (*LoadReport, error) {
 		schema[tb.Name] = tb
 	}
 
-	rep := &LoadReport{RowCounts: make(map[string]int64), Skipped: skipped}
+	rep := &LoadReport{Dialect: o.Dialect, RowCounts: make(map[string]int64), Skipped: skipped}
 	seenIndex := make(map[string]string)
 	for _, tb := range tables {
 		tm := mf.ForTable(tb.Name)

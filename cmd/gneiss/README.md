@@ -549,9 +549,11 @@ Example:
 ### import-sqlite
 
 `import-sqlite` imports a SQLite-family dump into a new Gneiss database.
-There is no auto-detection in this command: the dialect defaults to
-`sqlite` unless you pass `--dialect`, and an explicit `--dialect` always
-wins.
+With no `--dialect`, the SQL-text dialect is auto-detected from the
+first non-empty dump line (`PRAGMA foreign_keys=OFF` or `CREATE TYPE`
+means turso, anything else sqlite). An explicit `--dialect` always
+wins, and the sqlrite legs stay explicit-only (`--schema`/`--table`
+require an explicit sqlrite dialect; auto with either fails closed).
 
 Usage:
 ```
@@ -562,7 +564,7 @@ Usage:
   gneiss import-sqlite [options] -o <dst-gneiss-file> <dump.sql> [flags]
 
 Flags:
-      --dialect string           input dialect: sqlite|turso|sqlrite-csv|sqlrite-json (default "sqlite")
+      --dialect string           input dialect: sqlite|turso|sqlrite-csv|sqlrite-json (empty = auto-detect sqlite|turso)
   -h, --help                     help for import-sqlite
       --map string               declarative JSON mapping file (table renames, key columns, indexes, FTS, TTL)
       --no-sync                  load the destination with NoSync (see the root README mmap and sync policy)

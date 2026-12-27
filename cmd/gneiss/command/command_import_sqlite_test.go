@@ -121,9 +121,76 @@ func TestImportSqliteCommandSqlriteNeedsSchema(t *testing.T) {
 }
 
 func TestImportSqliteCommandSchemaRejectedOnSQL(t *testing.T) {
+	// Explicit sqlite (was relying on the old implicit "sqlite" flag
+	// default; --dialect now defaults to auto, so spell it out to pin
+	// the explicit-dialect rejection S3).
+	dump := writeImportFile(t, "mini.dump", importSqliteMiniDump)
+	schema := writeImportFile(t, "s.sql", "CREATE TABLE \"users\" (\"id\" INTEGER PRIMARY KEY);\n")
+	dst := filepath.Join(t.TempDir(), "dst.db")
+	_, err := runImportSqlite(t, "-o", dst, "--dialect", "sqlite", "--schema", schema, dump)
+	require.ErrorIs(t, err, command.ErrImportSqliteSchemaNotApplicable)
+}
+
+const importSqliteTursoDump = `PRAGMA foreign_keys=OFF;
+BEGIN TRANSACTION;
+CREATE TYPE mood AS ENUM ('ok','tired');
+CREATE TABLE "notes" ("id" INTEGER PRIMARY KEY, "body" TEXT);
+INSERT INTO "notes" VALUES(1,'hello');
+INSERT INTO "notes" VALUES(2,'bye');
+COMMIT;
+`
+
+func TestImportSqliteCommandAutoDetectsTurso(t *testing.T) {
+	dump := writeImportFile(t, "turso.dump", importSqliteTursoDump)
+	dst := filepath.Join(t.TempDir(), "dst.db")
+	out, err := runImportSqlite(t, "-o", dst, dump)
+	require.NoError(t, err)
+	require.Contains(t, out, "2 rows")
+
+	db, err := gneiss.Open(dst, 0600, &gneiss.Options{ReadOnly: true})
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		bkt := tx.Bucket([]byte("notes"))
+		require.NotNil(t, bkt)
+		n := 0
+		require.NoError(t, bkt.ForEach(func(k, v []byte) error { n++; return nil }))
+		require.Equal(t, 2, n)
+		return nil
+	}))
+}
+
+func TestImportSqliteCommandExplicitDialectWins(t *testing.T) {
+	dump := writeImportFile(t, "turso.dump", importSqliteTursoDump)
+	dst := filepath.Join(t.TempDir(), "dst.db")
+	_, err := runImportSqlite(t, "-o", dst, "--dialect", "sqlite", dump)
+	require.ErrorContains(t, err, "CREATE TYPE")
+}
+
+func TestImportSqliteCommandWhitespaceDialectRejected(t *testing.T) {
+	dump := writeImportFile(t, "turso.dump", importSqliteTursoDump)
+	dst := filepath.Join(t.TempDir(), "dst.db")
+	_, err := runImportSqlite(t, "-o", dst, "--dialect", " ", dump)
+	require.ErrorContains(t, err, "unknown dialect")
+	_, statErr := os.Stat(dst)
+	require.True(t, os.IsNotExist(statErr))
+}
+
+func TestImportSqliteCommandAutoRejectsSchema(t *testing.T) {
 	dump := writeImportFile(t, "mini.dump", importSqliteMiniDump)
 	schema := writeImportFile(t, "s.sql", "CREATE TABLE \"users\" (\"id\" INTEGER PRIMARY KEY);\n")
 	dst := filepath.Join(t.TempDir(), "dst.db")
 	_, err := runImportSqlite(t, "-o", dst, "--schema", schema, dump)
-	require.ErrorIs(t, err, command.ErrImportSqliteSchemaNotApplicable)
+	require.ErrorContains(t, err, "auto-detect")
+	_, statErr := os.Stat(dst)
+	require.True(t, os.IsNotExist(statErr), "auto+--schema must fail before creating dst, stat err = %v", statErr)
+}
+
+func TestImportSqliteCommandAutoRejectsTable(t *testing.T) {
+	dump := writeImportFile(t, "mini.dump", importSqliteMiniDump)
+	dst := filepath.Join(t.TempDir(), "dst.db")
+	_, err := runImportSqlite(t, "-o", dst, "--table", "users", dump)
+	require.ErrorContains(t, err, "auto-detect")
+	_, statErr := os.Stat(dst)
+	require.True(t, os.IsNotExist(statErr), "auto+--table must fail before creating dst, stat err = %v", statErr)
 }
