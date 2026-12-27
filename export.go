@@ -141,7 +141,11 @@ func marshalJSONLLine(record records.Record) ([]byte, error) {
 		if errDecode != nil {
 			return nil, fmt.Errorf("%w: record %s: %v", records.ErrNonJSONPayload, record.ID, errDecode)
 		}
-		rawPayload, errMarshal := json.Marshal(fields)
+		normalizedFields, errNormalize := normalizeJSONValue(fields)
+		if errNormalize != nil {
+			return nil, fmt.Errorf("%w: record %s: %v", records.ErrNonJSONPayload, record.ID, errNormalize)
+		}
+		rawPayload, errMarshal := json.Marshal(normalizedFields)
 		if errMarshal != nil {
 			return nil, fmt.Errorf("%w: record %s: %v", records.ErrNonJSONPayload, record.ID, errMarshal)
 		}
@@ -160,6 +164,53 @@ func marshalJSONLLine(record records.Record) ([]byte, error) {
 		return nil, fmt.Errorf("gneiss: marshal JSONL line for %s: %w", record.ID, errMarshal)
 	}
 	return append(line, '\n'), nil
+}
+
+// normalizeJSONValue converts a decoded CBOR payload tree into a
+// JSON-marshalable one: nested CBOR maps decode as map[any]any,
+// which encoding/json refuses, so maps are rebuilt as
+// map[string]any recursively (lists element-wise). Non-string map
+// keys fail closed — silently stringifying them could alias two
+// distinct keys onto one JSON name.
+func normalizeJSONValue(value any) (any, error) {
+	switch typedValue := value.(type) {
+	case map[any]any:
+		normalized := make(map[string]any, len(typedValue))
+		for mapKey, mapValue := range typedValue {
+			textKey, isString := mapKey.(string)
+			if !isString {
+				return nil, fmt.Errorf("non-string CBOR map key %v", mapKey)
+			}
+			normalizedValue, errNormalize := normalizeJSONValue(mapValue)
+			if errNormalize != nil {
+				return nil, errNormalize
+			}
+			normalized[textKey] = normalizedValue
+		}
+		return normalized, nil
+	case map[string]any:
+		normalized := make(map[string]any, len(typedValue))
+		for mapKey, mapValue := range typedValue {
+			normalizedValue, errNormalize := normalizeJSONValue(mapValue)
+			if errNormalize != nil {
+				return nil, errNormalize
+			}
+			normalized[mapKey] = normalizedValue
+		}
+		return normalized, nil
+	case []any:
+		normalized := make([]any, len(typedValue))
+		for indexValue, element := range typedValue {
+			normalizedValue, errNormalize := normalizeJSONValue(element)
+			if errNormalize != nil {
+				return nil, errNormalize
+			}
+			normalized[indexValue] = normalizedValue
+		}
+		return normalized, nil
+	default:
+		return value, nil
+	}
 }
 
 // isNilWriter reports whether writer is absent: a nil interface, or a

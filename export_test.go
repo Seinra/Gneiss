@@ -446,3 +446,25 @@ func TestTxExportJSONLFailingWriter(t *testing.T) {
 	require.Equal(t, 0, count)
 	require.Contains(t, badWriter.buf.String(), "\n", "first line out before the failure: documented partial write")
 }
+
+// Nested CBOR maps (e.g. file-provenance spans) decode as
+// map[any]any; ExportJSONL must normalize them to string-keyed maps
+// and render them instead of failing the whole dump closed.
+func TestTxExportJSONLNestedPayloadSpansRender(t *testing.T) {
+	db := openExportJSONLDB(t)
+	const recordType = "gneiss.test/export-nested"
+	defineExportJSONLIndex(t, recordType)
+	payload, errEncode := records.EncodePayload(map[string]any{
+		"path": "main.go",
+		"spans": []any{
+			map[string]any{"name": "main", "kind": "function", "line": 1, "end_line": 9},
+		},
+	})
+	require.NoError(t, errEncode)
+	createExportJSONLRecord(t, db, recordType, payload)
+	var output bytes.Buffer
+	count, errExport := runExportJSONL(t, db, recordType, &output)
+	require.NoError(t, errExport)
+	require.Equal(t, 1, count)
+	require.Contains(t, output.String(), `"spans":[{"end_line":9,"kind":"function","line":1,"name":"main"}]`, "nested spans must render as JSON objects")
+}
