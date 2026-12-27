@@ -40,7 +40,13 @@ func newImportSqliteCommand() *cobra.Command {
 		Short: "imports a SQLite dump (or sqlrite CSV/JSON plus a DDL sidecar) into a new Gneiss database.",
 		Long: `import-sqlite parses a SQLite-family export and loads it into a new Gneiss database.
 
-Input dialects (--dialect, default "sqlite"):
+Input dialects (--dialect, default "" = auto-detect):
+  "" (omitted) auto-detect sqlite vs turso from the first non-empty
+               dump line (PRAGMA foreign_keys=OFF or CREATE TYPE means
+               turso, anything else sqlite; an empty file is sqlite).
+               Auto covers the SQL-text legs only: auto together with
+               --schema or --table fails closed, because the sqlrite
+               legs require an explicit dialect.
   sqlite       sqlite3 CLI .dump SQL text (canonical): schema lines plus
                per-table INSERT INTO ... VALUES(...) rows.
   turso        turso CLI .dump SQL text: sqlite shape plus CREATE TYPE
@@ -50,6 +56,8 @@ Input dialects (--dialect, default "sqlite"):
                SELECT sql FROM sqlrite_master).
   sqlrite-json sqlrite SELECT output as one JSON object per line, same
                --table/--schema rules as sqlrite-csv.
+
+An explicit --dialect always wins over auto-detection.
 
 Mapping (D3): one Gneiss bucket per source table by convention; row keys
 are the source INTEGER PRIMARY KEY / rowid (fixed-width big-endian, so
@@ -90,7 +98,7 @@ indexes are rebuilt on the Gneiss side, never executed as SQL.`,
 
 func (o *importSqliteOptions) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVarP(&o.dstPath, "output", "o", "", "")
-	fs.StringVar(&o.dialect, "dialect", "sqlite", "input dialect: sqlite|turso|sqlrite-csv|sqlrite-json")
+	fs.StringVar(&o.dialect, "dialect", "", "input dialect: sqlite|turso|sqlrite-csv|sqlrite-json (empty = auto-detect sqlite|turso)")
 	fs.StringVar(&o.mapPath, "map", "", "declarative JSON mapping file (table renames, key columns, indexes, FTS, TTL)")
 	fs.StringVar(&o.schemaPath, "schema", "", "DDL sidecar file (required for sqlrite-csv/sqlrite-json)")
 	fs.StringVar(&o.table, "table", "", "single data table (required for sqlrite-csv/sqlrite-json)")
@@ -104,6 +112,17 @@ func (o *importSqliteOptions) AddFlags(fs *pflag.FlagSet) {
 func (o *importSqliteOptions) Validate(srcPath string) (err error) {
 	if o.dstPath == "" {
 		return errors.New("output file required")
+	}
+	if o.dialect == "" {
+		// Auto-detect covers the SQL-text legs only; --schema/--table
+		// are sqlrite-legs inputs and require an explicit dialect.
+		if o.schemaPath != "" {
+			return errors.New("import-sqlite: --schema needs an explicit sqlrite dialect (auto-detect covers sqlite|turso only)")
+		}
+		if o.table != "" {
+			return errors.New("import-sqlite: --table needs an explicit sqlrite dialect (auto-detect covers sqlite|turso only)")
+		}
+		return nil
 	}
 	d, err := importsqlite.ParseDialect(o.dialect)
 	if err != nil {
@@ -132,9 +151,16 @@ func (o *importSqliteOptions) Run(cmd *cobra.Command, srcPath string) (err error
 		return ErrImportSqliteSourceIsDestination
 	}
 
-	dialect, err := importsqlite.ParseDialect(o.dialect)
-	if err != nil {
-		return err
+	// Empty --dialect stays empty: the engine auto-detects sqlite vs
+	// turso (and re-validates schema/table fail-closed). Explicit
+	// values keep ParseDialect validation exactly as before.
+	var dialect importsqlite.Dialect
+	if o.dialect != "" {
+		d, err := importsqlite.ParseDialect(o.dialect)
+		if err != nil {
+			return err
+		}
+		dialect = d
 	}
 
 	// open destination database.

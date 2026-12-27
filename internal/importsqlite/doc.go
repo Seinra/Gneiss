@@ -11,11 +11,15 @@
 // preamble and __turso_* internal objects, both skipped. The sqlrite
 // legs (no .dump exists there) are header+rows CSV or JSON-lines rows
 // plus a DDL sidecar file from SELECT sql FROM sqlrite_master.
-// Dialect selection is explicit: an explicit --dialect always wins, and
-// the CLI and Import default to sqlite. DetectDialect exists as a helper
-// but is not wired into the Import flow, so the flow does not
-// auto-detect the dialect; a wrong explicit dialect fails closed at
-// parse time, never mis-loads.
+// Dialect selection: an explicit --dialect always wins, and a wrong
+// explicit dialect fails closed at parse time, never mis-loads. With
+// no explicit dialect (empty ImportOptions.Dialect, the CLI default),
+// Load auto-detects sqlite vs turso from the first non-empty dump
+// line via DetectDialect, reading at most a bounded sniff: IO or
+// oversize failures surface as errors, never a silent sqlite
+// fallback, and an empty file (no first line) detects as sqlite.
+// The sqlrite legs stay explicit-only: auto together with
+// --schema/--table fails closed.
 //
 // Mapping. Convention first: one bucket per table, row key from
 // the preserve-rowid column, the declared key column, the DDL
