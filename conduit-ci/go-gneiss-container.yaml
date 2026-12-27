@@ -1,7 +1,11 @@
-# Leg B containerized (default): lane Go container-side.
+# Leg B containerized (default): proves toolchain resolves
+# and ./internal/... passes container-side.
 image: default
 commands:
+  # probe via version, no env (env miente sin GOPATH)
   - {command: "go version"}
   - {command: "go test ./internal/... -count=1"}
-# Pins: toolchain en .go-version y go.mod.
+# Scope: image: default routes container via podman scope;
+# steps unpinned on purpose (inherit the route).
+# Pins: toolchain en .go-version y go.mod, nunca digests aca.
 # Nota: leg liviano; el full va en Leg A host.

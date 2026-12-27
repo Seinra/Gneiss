@@ -9,6 +9,9 @@
 # Tracking: bench usa temp auto.
 # Sin --work no hay artefacto.
 # .private ya cubre odd/**.
+# Step budget: las mediciones son el payload;
+# techo 30m por step (el default 10m mataría W3).
+timeoutMs: 1800000
 commands:
   # probe version, no env.
   # env miente sin GOPATH.

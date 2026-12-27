@@ -1,13 +1,15 @@
-# Gneiss failpoint suite via Conduit — opt-in leg, host-only (backend:exec).
-# LINUX/WSL-ONLY: gofail enable renames with an open handle, which Windows
-# refuses (sharing violation, upstream defect); this leg cannot pass on a
-# Windows host. Schedule it on Linux runners or run it in WSL by hand.
-# Opt-in like test-robustness: NOT part of the default suite, so it never
-# fattens every run (the default suite already runs ~17min). Run on demand
-# when failpoint markers or init paths change.
-# The gofail-generated files are transient: enable rewrites .go files in
-# place, and the final disable step restores them, keeping the tree clean.
-# Never commit generated gofail output.
+# Gneiss failpoint suite via Conduit — opt-in leg,
+# host-only (backend: exec: enable/disable edit sources
+# in place and restore the tree; that contract is
+# designed for the host leg).
+# LINUX/WSL-ONLY: gofail enable renames with an open
+# handle, which Windows refuses (sharing violation,
+# upstream defect) — cannot pass on a Windows host;
+# schedule on Linux/WSL.
+# Opt-in: NOT part of the default suite (~17min); run
+# on demand when failpoint markers/init change.
+# Generated gofail files are transient; the final disable restores a clean tree.
+# No-go: never commit generated gofail output (dirty tree for the next reader).
 kind: generic
 commands:
   # step 1: instrument the gofail markers (comments become live failpoints).
@@ -16,6 +18,9 @@ commands:
   # step 2: failpoint suite (-count=1 anti-cache, backend unico hashmap).
   - command: go test -count=1 -timeout 30m ./tests/failpoint
     backend: exec
+    # step budget matches the go -timeout (30m); the
+    # 10m step default would kill the suite mid-run.
+    timeoutMs: 1800000
   # step 3: runs last on success — uninstruments and restores a clean tree.
   # NOTE: no always/on-failure idiom exists in sibling legs; if step 2
   # fails, run `go tool go.etcd.io/gofail disable .` by hand before committing.
