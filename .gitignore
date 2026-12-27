@@ -22,6 +22,8 @@ cover-*.out
 .codegraph/
 .crystallize/
 .conduit-worktrees/
+# pi-lens project config: local harness tooling (Rule 20 ignores), never committed
+/.pi-lens.json
 # Pin local de proyecto Engram (detección por config, machine-local)
 /.engram/
 # Corpus bench W14 (snapshots sqlite 100M+): nunca se commitean

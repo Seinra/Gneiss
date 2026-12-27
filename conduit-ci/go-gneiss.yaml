@@ -16,6 +16,9 @@ commands:
   - command: BBOLT_VERIFY=all
       go test -count=1 -timeout 30m . ./internal/... ./cmd/gneiss/...
     backend: exec
+    # step budget for the suite itself (30m); the go
+    # -timeout alone would die at the 10m step default.
+    timeoutMs: 1800000
   # leg wasm: portabilidad compile-only (build+vet GOOS=js GOARCH=wasm).
   # Atrapa tags que recapturen GOOS wasm (deuda clase: tags negativos
   # recapturan GOOS futuros). Runtime NO soportado: mmap falla en Open
@@ -26,5 +29,6 @@ commands:
     backend: exec
 # No-gos: nada de sudo/dmflakey/robustness (piden Linux+root).
 # Pins: toolchain en .go-version y go.mod, nunca digests aca.
-# Container: BLOQUEADO por infra (RLock go.mod en 9p,
-# job gneiss-p1-container-run-2). Re-evaluar con flock.
+# Container: BLOQUEADO por infra para la suite completa (RLock go.mod en 9p,
+# job gneiss-p1-container-run-2); el leg liviano container-side vive en
+# go-gneiss-container.yaml. Re-evaluar con flock.

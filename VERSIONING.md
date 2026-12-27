@@ -62,6 +62,15 @@ the published `SHA256SUMS.txt` checksums.
 4. Announce URL+sha for pinning (pins carry URL+sha, never semver
    ranges — but the number still has to tell the truth).
 
+## Yanked releases
+
+A retracted release is never deleted or rewritten. Annotate the
+per-release CHANGELOG head `YANKED <date> (<reason>)`, name its
+successor, and keep the tag: consumers pin exact sha, so a yank is
+communication, not erasure. Precedent: the v2.0.0/v2.0.1 line was
+retracted and superseded by v2.0.2 (this procedure is standing
+go-forward; the earlier tags no longer exist).
+
 ## CI version gate — explicitly out
 
 No automated gate asserts the product version today, deliberately: the
