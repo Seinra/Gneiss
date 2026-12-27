@@ -1,6 +1,7 @@
 // Package importsqlite parses the canonical inputs of the generic
-// SQLite→Gneiss importer (D1/D2): sqlite3 CLI `.dump` SQL text (default),
-// turso `.dump` with its deltas, and the sqlrite CSV/JSON legs with a
+// SQLite→Gneiss importer (D1/D2): sqlite3 CLI `.dump` SQL text,
+// turso `.dump` with its deltas (both auto-detected when no dialect
+// is given), and the sqlrite CSV/JSON legs with a
 // master DDL sidecar. Additive-only surface for T3; no engine changes.
 package importsqlite
 
