@@ -8,25 +8,70 @@
 // Gneiss; the tree-sitter extractor stays in the consumer
 // (Crystallize), which writes rows shaped like this package's Node
 // and FileProvenance records. This package therefore contains no
-// extraction, no importer of consumer formats, and no graph
-// algorithms: edge instantiation and traversal over this schema are
-// a follow-up slice (T4), not part of this package. Workflows,
-// retrieval, fusion, and transport likewise stay in the consumer.
+// extraction and no importer of consumer formats. Edge
+// instantiation and traversal (T4) DO live here over the schema:
+// graph edges are stored through the generic edges primitive and
+// blast radius is read back from the substrate, so a consumer
+// never rebuilds a snapshot graph to answer reachability.
+// Workflows, retrieval, fusion, and transport likewise stay in
+// the consumer.
 //
 // Placement: a subpackage like edges/, records/, and index/ (not a
 // root file), because this package imports history, which imports
 // the root engine package — a root file importing history would be
 // an import cycle. Subpackages here use the public Tx API only.
 //
-// Storage layout: each namespace owns two record buckets derived
-// from the namespace (NodesBucketName and FilesBucketName, the
-// chunks/ precedent for multi-bucket namespaces), because the
-// index substrate derives a record's bucket from its Type
-// (index.BucketForType is the identity, one Type per bucket). The
-// suffixes differ, so node and file buckets are injective across
-// namespaces. Index definitions are process memory and must be
-// re-declared after every restart (index.Define precedent):
-// Register per process, before any Put or seek.
+// Storage layout: each namespace owns three record buckets derived
+// from the namespace (NodesBucketName, FilesBucketName, and
+// EdgesBucketName, the chunks/ precedent for multi-bucket
+// namespaces), because the index substrate derives a record's
+// bucket from its Type (index.BucketForType is the identity, one
+// Type per bucket). The suffixes differ, so node, file, and edge
+// buckets are injective across namespaces. Index definitions are
+// process memory and must be re-declared after every restart
+// (index.Define precedent): Register per process, before any Put
+// or seek. Register also declares the edges indexes on the edges
+// bucket, so restart/re-register semantics match the node and
+// file buckets.
+//
+// Edge storage and the namespace-collision argument (T4): graph
+// edges live in the bucket <ns>_edges, one edges.Edge record per
+// (From, To, Type) triple with node stable IDs as endpoints,
+// stored through edges.Put in the same tx (see edges.go for the
+// edge API, vocabulary-as-data, and traversal semantics). The
+// _edges derivation cannot collide with this package's other
+// derived buckets or with their history/manifest buckets:
+//
+//   - Suffix: _nodes, _files, and _edges are pairwise-distinct
+//     fixed suffixes (all six bytes). A derived bucket always
+//     ends in exactly one of them, so an edges bucket never
+//     equals a nodes/files bucket of ANY namespace (equality
+//     would require one string to end in two distinct fixed
+//     suffixes); within a kind, stripping the fixed suffix is
+//     injective in the namespace.
+//   - History/manifest class: history buckets are named
+//     _history_<bucket> (and _history_exp_<bucket>),
+//     manifest buckets _manifest_<bucket>. A caller namespace
+//     such as "_history_foo" would derive live buckets that ARE
+//     history buckets of namespace "foo" (likewise "_history",
+//     whose "_history_edges" completes the prefix, and
+//     "_manifest_foo"). namespaceBuckets therefore refuses
+//     (ErrReservedNamespace) any namespace whose derived bucket
+//     starts with "_history_" or "_manifest_" — fail closed in
+//     Register (panic) and in every operation (typed error) —
+//     before anything is read or written. With that refusal, no
+//     derived live bucket is a history/manifest bucket of any
+//     bucket, and a history bucket of a derived bucket equals a
+//     derived live bucket only under a refused namespace, so
+//     same- and cross-namespace collisions in this class are
+//     refused rather than silently mixed.
+//   - Direct edges namespaces: the literal "<graphNs>_edges"
+//     name is reserved by this derivation. A caller using the
+//     edges primitive directly in the same database must not
+//     choose that name for an unrelated namespace (the chunks/
+//     _chunk_<ns>_c reservation is the same convention); two
+//     codegraph graphs in one database still partition exactly,
+//     by the injectivity above.
 //
 // A Node is stored as one record whose canonical-CBOR payload
 // carries the Symbol fields (kind, name, qualpath, file,
@@ -51,11 +96,12 @@
 // extractor stamp and the sha256 are opaque data here — their
 // formats are owned by the extractor in the consumer.
 //
-// History/tombstone inheritance: every Put appends the stored
-// record version to history under the record-bucket namespace in
-// the SAME tx (history.Append precedent in edges), so creates are
-// seq 1 and replaces append a new version. Seeks read live rows
-// only.
+// History/tombstone inheritance: every node/file Put appends the
+// stored record version to history under the record-bucket
+// namespace in the SAME tx (history.Append precedent in edges),
+// so creates are seq 1 and replaces append a new version; edge
+// Puts inherit the same from edges.Put under the edges bucket.
+// Seeks read live rows only.
 //
 // Validation fails closed before anything is written: empty
 // kind/name/file/path, negative lines or file numbers, end before
@@ -82,9 +128,11 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	gneiss "github.com/Seinra/gneiss/v2"
+	"github.com/Seinra/gneiss/v2/edges"
 	"github.com/Seinra/gneiss/v2/history"
 	"github.com/Seinra/gneiss/v2/index"
 	"github.com/Seinra/gneiss/v2/records"
@@ -100,12 +148,24 @@ const (
 	IndexByPath = "by_path"
 )
 
-// Bucket-name suffixes separating the two record buckets a
-// namespace owns. The suffixes differ, so the derivation is
-// injective across record kinds and across namespaces.
+// Bucket-name suffixes separating the record buckets a namespace
+// owns. The suffixes are pairwise-distinct fixed strings, so the
+// derivation is injective across record kinds and across
+// namespaces (see the package collision argument).
 const (
 	nodesBucketSuffix = "_nodes"
 	filesBucketSuffix = "_files"
+	edgesBucketSuffix = "_edges"
+)
+
+// Derived-bucket prefixes owned by the history substrate
+// (history.HistoryBucketName / ExpiredBucketName /
+// ManifestBucketName). A namespace deriving a bucket with either
+// prefix would alias a history or manifest bucket, so
+// namespaceBuckets refuses it fail-closed.
+const (
+	historyBucketPrefix  = "_history_"
+	manifestBucketPrefix = "_manifest_"
 )
 
 // Payload field names in the canonical-CBOR records. Node fields
@@ -138,7 +198,10 @@ var (
 	ErrEmptyNamespace = errors.New("codegraph: empty namespace")
 	// ErrReservedNamespace refuses namespaces owned by the
 	// substrate itself (the record-index root, the
-	// schema-snapshot bucket).
+	// schema-snapshot bucket) and namespaces whose derived
+	// buckets would alias history/manifest buckets
+	// (_history_/_manifest_-prefixed derivations — see the
+	// package collision argument).
 	ErrReservedNamespace = errors.New("codegraph: reserved namespace")
 	// ErrEmptyField refuses records with an empty required string
 	// field (node kind/name/file, file path, span name/kind): an
@@ -237,47 +300,69 @@ func FilesBucketName(namespace string) []byte {
 	return []byte(namespace + filesBucketSuffix)
 }
 
-// bucketNames validates the namespace shape and derives both
-// bucket names. The reserved check mirrors edges: the namespace
-// itself may not name substrate-owned buckets, and the derived
-// bucket names must fit the engine key limit.
-func bucketNames(namespace string) (nodesBucket, filesBucket string, errValidate error) {
+// EdgesBucketName derives the graph-edge bucket for a namespace:
+// the edges namespace holding this graph's edge records. Pure
+// derivation, no validation — operations validate through
+// namespaceBuckets. See the package collision argument for why
+// this name is reserved and cannot alias the node/file buckets
+// or their history/manifest buckets.
+func EdgesBucketName(namespace string) []byte {
+	return []byte(namespace + edgesBucketSuffix)
+}
+
+// namespaceBuckets validates the namespace shape and derives all
+// three bucket names. The reserved check mirrors edges: the
+// namespace itself may not name substrate-owned buckets, every
+// derived bucket name must fit the engine key limit, and no
+// derived bucket may start with _history_/_manifest_ (the
+// history/manifest collision class — see the package collision
+// argument). Validation runs before any read or write.
+func namespaceBuckets(namespace string) (nodesBucket, filesBucket, edgesBucket string, errValidate error) {
 	switch {
 	case namespace == "":
-		return "", "", ErrEmptyNamespace
+		return "", "", "", ErrEmptyNamespace
 	case namespace == index.RootBucket || namespace == records.SchemaBucketName:
-		return "", "", fmt.Errorf("%w: %s", ErrReservedNamespace, namespace)
+		return "", "", "", fmt.Errorf("%w: %s", ErrReservedNamespace, namespace)
 	}
 	nodesBucket = string(NodesBucketName(namespace))
 	filesBucket = string(FilesBucketName(namespace))
-	if len(nodesBucket) > gneiss.MaxKeySize || len(filesBucket) > gneiss.MaxKeySize {
-		return "", "", fmt.Errorf("%w: namespace bucket names exceed %d bytes", ErrFieldTooLarge, gneiss.MaxKeySize)
+	edgesBucket = string(EdgesBucketName(namespace))
+	if len(nodesBucket) > gneiss.MaxKeySize || len(filesBucket) > gneiss.MaxKeySize || len(edgesBucket) > gneiss.MaxKeySize {
+		return "", "", "", fmt.Errorf("%w: namespace bucket names exceed %d bytes", ErrFieldTooLarge, gneiss.MaxKeySize)
 	}
-	return nodesBucket, filesBucket, nil
+	for _, derivedBucket := range []string{nodesBucket, filesBucket, edgesBucket} {
+		if strings.HasPrefix(derivedBucket, historyBucketPrefix) || strings.HasPrefix(derivedBucket, manifestBucketPrefix) {
+			return "", "", "", fmt.Errorf("%w: %s derives reserved bucket %s", ErrReservedNamespace, namespace, derivedBucket)
+		}
+	}
+	return nodesBucket, filesBucket, edgesBucket, nil
 }
 
-// Register declares the by_file/by_kind indexes on the node bucket
-// and the by_path index on the file bucket for namespace.
-// Re-declaration replaces (the normal restart path: definitions
-// are process memory). It panics on programmer error — empty,
-// reserved, or oversized namespace — mirroring index.Define and
-// edges.Register.
+// Register declares the by_file/by_kind indexes on the node bucket,
+// the by_path index on the file bucket, and the edges indexes
+// (by_from/by_to/by_type, via edges.Register) on the edges bucket
+// for namespace. Re-declaration replaces (the normal restart
+// path: definitions are process memory). It panics on programmer
+// error — empty, reserved, or oversized namespace — mirroring
+// index.Define and edges.Register.
 func Register(namespace string) {
-	nodesBucket, filesBucket, errValidate := bucketNames(namespace)
+	nodesBucket, filesBucket, edgesBucket, errValidate := namespaceBuckets(namespace)
 	if errValidate != nil {
 		panic(fmt.Sprintf("codegraph: Register: %v", errValidate))
 	}
 	index.Define(index.Definition{Name: IndexByFile, Bucket: nodesBucket, Unique: false, Extract: nodeIndexExtractor(fieldFile)})
 	index.Define(index.Definition{Name: IndexByKind, Bucket: nodesBucket, Unique: false, Extract: nodeIndexExtractor(fieldKind)})
 	index.Define(index.Definition{Name: IndexByPath, Bucket: filesBucket, Unique: false, Extract: fileIndexExtractor()})
+	edges.Register(edgesBucket)
 }
 
 // Unregister drops every index declaration for namespace, if
-// present.
+// present, including the edges indexes.
 func Unregister(namespace string) {
 	index.Undefine(string(NodesBucketName(namespace)), IndexByFile)
 	index.Undefine(string(NodesBucketName(namespace)), IndexByKind)
 	index.Undefine(string(FilesBucketName(namespace)), IndexByPath)
+	edges.Unregister(string(EdgesBucketName(namespace)))
 }
 
 // StableID returns the stable identity of node:
@@ -765,7 +850,7 @@ func findFileByPath(tx *gneiss.Tx, filesBucket, path string) (records.Record, bo
 // Register.
 func PutNode(tx *gneiss.Tx, namespace string, node Node) (string, error) {
 	const op = "codegraph-put-node"
-	nodesBucket, _, errValidate := bucketNames(namespace)
+	nodesBucket, _, _, errValidate := namespaceBuckets(namespace)
 	if errValidate != nil {
 		return "", gneiss.WrapE2(op, []byte(namespace), nil, errValidate)
 	}
@@ -817,7 +902,7 @@ func PutNode(tx *gneiss.Tx, namespace string, node Node) (string, error) {
 // Requires a write tx and a prior Register.
 func PutFileProvenance(tx *gneiss.Tx, namespace string, fileProvenance FileProvenance) error {
 	const op = "codegraph-put-file"
-	_, filesBucket, errValidate := bucketNames(namespace)
+	_, filesBucket, _, errValidate := namespaceBuckets(namespace)
 	if errValidate != nil {
 		return gneiss.WrapE2(op, []byte(namespace), nil, errValidate)
 	}
@@ -897,7 +982,7 @@ func sortNodes(nodes []Node) {
 // the empty/oversize fast path.
 func seekNodes(tx *gneiss.Tx, namespace, indexName, value string) ([]Node, error) {
 	const op = "codegraph-seek-nodes"
-	nodesBucket, _, errValidate := bucketNames(namespace)
+	nodesBucket, _, _, errValidate := namespaceBuckets(namespace)
 	if errValidate != nil {
 		return nil, gneiss.WrapE2(op, []byte(namespace), nil, errValidate)
 	}
@@ -957,7 +1042,7 @@ func NodesByKind(tx *gneiss.Tx, namespace, kind string) ([]Node, error) {
 // closed with ErrCorruptFileProvenance.
 func GetFileProvenance(tx *gneiss.Tx, namespace, path string) (FileProvenance, bool, error) {
 	const op = "codegraph-get-file"
-	_, filesBucket, errValidate := bucketNames(namespace)
+	_, filesBucket, _, errValidate := namespaceBuckets(namespace)
 	if errValidate != nil {
 		return FileProvenance{}, false, gneiss.WrapE2(op, []byte(namespace), nil, errValidate)
 	}
