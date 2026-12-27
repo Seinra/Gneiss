@@ -464,3 +464,74 @@ func TestCorruptPayloadFailsClosed(t *testing.T) {
 		return nil
 	}))
 }
+
+// Same-tx visibility (native-review advisory R3-001): Put, seek,
+// replace-Put and Delete inside ONE transaction must see each
+// other's effects, or batched callers could duplicate/miss deletes.
+func TestSameTxVisibility(t *testing.T) {
+	db := edgesOpenDB(t)
+	namespace := "edge-sametx"
+	edgesRegister(t, namespace)
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		require.NoError(t, edges.Put(tx, namespace, edges.Edge{From: "a", To: "b", Type: "calls", Provenance: "v1"}))
+		got, errSeek := edges.Out(tx, namespace, "a")
+		require.NoError(t, errSeek)
+		require.Equal(t, []edges.Edge{{From: "a", To: "b", Type: "calls", Provenance: "v1"}}, got)
+		require.NoError(t, edges.Put(tx, namespace, edges.Edge{From: "a", To: "b", Type: "calls", Provenance: "v2"}))
+		got, errSeek = edges.Out(tx, namespace, "a")
+		require.NoError(t, errSeek)
+		require.Equal(t, []edges.Edge{{From: "a", To: "b", Type: "calls", Provenance: "v2"}}, got, "same-tx replace must be visible")
+		require.NoError(t, edges.Delete(tx, namespace, "a", "b", "calls"))
+		got, errSeek = edges.Out(tx, namespace, "a")
+		require.NoError(t, errSeek)
+		require.Empty(t, got, "same-tx delete must be visible")
+		return nil
+	}))
+	require.Equal(t, 0, edgesBucketCount(t, db, namespace))
+}
+
+// Restart persistence (advisory R3-002): definitions are process
+// memory; after close+reopen+re-register, pre-restart edges and
+// their history must remain seekable.
+func TestRestartPersistence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "edges-restart.db")
+	namespace := "edge-restart"
+	edges.Register(namespace)
+	db, errOpen := gneiss.Open(path, 0o600, nil)
+	require.NoError(t, errOpen)
+	edgesPut(t, db, namespace, edges.Edge{From: "a", To: "b", Type: "calls", Provenance: "before"})
+	require.NoError(t, db.Close())
+	edges.Unregister(namespace)
+
+	edges.Register(namespace)
+	reopened, errOpen := gneiss.Open(path, 0o600, nil)
+	require.NoError(t, errOpen)
+	defer func() { _ = reopened.Close() }()
+	t.Cleanup(func() { edges.Unregister(namespace) })
+	require.Equal(t, []edges.Edge{{From: "a", To: "b", Type: "calls", Provenance: "before"}}, edgesOut(t, reopened, namespace, "a"))
+	var seq uint64
+	require.NoError(t, reopened.View(func(tx *gneiss.Tx) error {
+		keys, errSeek := tx.SeekRecordIndex([]byte(namespace), []byte(edges.IndexByFrom), []byte("a"))
+		require.NoError(t, errSeek)
+		for key := range keys {
+			_, s, errLatest := history.Latest(tx, namespace, string(key))
+			require.NoError(t, errLatest)
+			seq = s
+		}
+		return nil
+	}))
+	require.Equal(t, uint64(1), seq)
+}
+
+// Exactly-at-limit acceptance (advisory R3-003): a value of exactly
+// MaxKeySize bytes stores and seeks (index bucket naming boundary).
+func TestExactlyAtLimitAccepted(t *testing.T) {
+	db := edgesOpenDB(t)
+	namespace := "edge-atlimit"
+	edgesRegister(t, namespace)
+	atLimit := strings.Repeat("x", gneiss.MaxKeySize)
+	edge := edges.Edge{From: atLimit, To: "b", Type: "calls", Provenance: "bound"}
+	edgesPut(t, db, namespace, edge)
+	require.Equal(t, []edges.Edge{edge}, edgesOut(t, db, namespace, atLimit))
+	require.Equal(t, []edges.Edge{edge}, edgesIn(t, db, namespace, "b"))
+}
