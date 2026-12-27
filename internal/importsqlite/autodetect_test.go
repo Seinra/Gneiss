@@ -1,6 +1,7 @@
 package importsqlite_test
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -140,5 +141,41 @@ func TestLoadAutoDirectoryFailsClosed(t *testing.T) {
 	db := openImportDB(t)
 	if _, err := importsqlite.Load(db, importsqlite.ImportOptions{DumpPath: t.TempDir()}); err == nil {
 		t.Fatal("auto-detect on a directory: want error, got nil")
+	}
+}
+
+// Native-review advisory R3-001: documented first-non-empty-line sniff
+// must skip leading blank/whitespace-only lines before the turso marker.
+func TestLoadAutoLeadingBlankLinesBeforeTursoMarker(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "turso.dump"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dump := writeDump(t, "blank-turso.dump", "\n   \n\t\n"+string(raw))
+	db := openImportDB(t)
+	rep, err := importsqlite.Load(db, importsqlite.ImportOptions{DumpPath: dump})
+	if err != nil {
+		t.Fatalf("Load blank-prefixed turso dump with empty dialect: %v", err)
+	}
+	if rep.Dialect != importsqlite.DialectTurso {
+		t.Fatalf("resolved dialect = %v, want turso", rep.Dialect)
+	}
+	if rep.RowCounts["notes"] != 2 || bucketCount(t, db, "notes") != 2 {
+		t.Fatalf("rows = %v, want notes=2 loaded", rep.RowCounts)
+	}
+}
+
+func TestLoadAutoAllBlankFileDefaultsSQLite(t *testing.T) {
+	dump := writeDump(t, "allblank.dump", "\n   \n\t\n\n")
+	db := openImportDB(t)
+	rep, err := importsqlite.Load(db, importsqlite.ImportOptions{DumpPath: dump})
+	if err != nil {
+		t.Fatalf("Load all-blank file with empty dialect: %v", err)
+	}
+	if rep.Dialect != importsqlite.DialectSQLite {
+		t.Fatalf("resolved dialect = %v, want sqlite for all-blank file", rep.Dialect)
+	}
+	if len(rep.Tables) != 0 {
+		t.Fatalf("tables = %+v, want none", rep.Tables)
 	}
 }
