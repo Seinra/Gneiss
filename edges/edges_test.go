@@ -536,9 +536,12 @@ func TestExactlyAtLimitAccepted(t *testing.T) {
 	require.Equal(t, []edges.Edge{edge}, edgesIn(t, db, namespace, "b"))
 }
 
-// Advisory R3-corrupt-sibling: Put/Delete resolve identity by
-// decoding every sibling sharing the From value; a corrupt sibling
-// must fail those mutating paths closed, writing nothing.
+// Advisory R3-corrupt-sibling: Put resolves identity by decoding
+// every sibling sharing the From value, so a corrupt sibling blocks
+// new Puts closed, writing nothing. Delete returns on first match:
+// deleting the valid edge created BEFORE the corrupt sibling
+// succeeds; deleting the corrupt triple itself (or an absent triple
+// with the same From) must scan past it and fails closed.
 func TestCorruptSiblingBlocksPutAndDelete(t *testing.T) {
 	db := edgesOpenDB(t)
 	namespace := "edge-corrupt-sibling"
@@ -580,6 +583,17 @@ func TestCorruptSiblingBlocksPutAndDelete(t *testing.T) {
 		require.True(t, errors.Is(errSeek, edges.ErrCorruptEdge), "seek after delete: got %v", errSeek)
 		return nil
 	}))
+	// Deletes that must scan PAST the corrupt sibling fail closed:
+	// the corrupt triple itself, and an absent triple sharing From.
+	errDeleteCorrupt := db.Update(func(tx *gneiss.Tx) error {
+		return edges.Delete(tx, namespace, "a", "c", "imports")
+	})
+	require.True(t, errors.Is(errDeleteCorrupt, edges.ErrCorruptEdge), "delete corrupt triple: got %v", errDeleteCorrupt)
+	errDeleteAbsent := db.Update(func(tx *gneiss.Tx) error {
+		return edges.Delete(tx, namespace, "a", "zzz", "calls")
+	})
+	require.True(t, errors.Is(errDeleteAbsent, edges.ErrCorruptEdge), "delete absent past corrupt: got %v", errDeleteAbsent)
+	require.Equal(t, 1, edgesBucketCount(t, db, namespace), "corrupt row still present, nothing else written")
 }
 
 // Advisory R3-handwritten-payload-tolerances: absent provenance
