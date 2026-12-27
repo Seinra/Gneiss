@@ -631,3 +631,93 @@ func TestUnknownEdgeTypeStoredVerbatimAsData(t *testing.T) {
 	}, cgOutEdges(t, db, namespace, betaID))
 	require.Equal(t, cgSortedIDs(betaID), cgBlastRadius(t, db, namespace, alphaID))
 }
+
+// Advisory R3-001: oversize target/node IDs read empty on a
+// registered namespace (distinct fast path from oversize Put).
+func TestOversizeTargetsReadEmpty(t *testing.T) {
+	db := cgOpenDB(t)
+	namespace := "cg-overseek"
+	cgRegister(t, namespace)
+	big := strings.Repeat("x", gneiss.MaxKeySize+1)
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		out, errBlast := codegraph.BlastRadius(tx, namespace, big)
+		require.NoError(t, errBlast)
+		require.Empty(t, out)
+		outEdges, errOut := codegraph.OutEdges(tx, namespace, big)
+		require.NoError(t, errOut)
+		require.Empty(t, outEdges)
+		inEdges, errIn := codegraph.InEdges(tx, namespace, big)
+		require.NoError(t, errIn)
+		require.Empty(t, inEdges)
+		return nil
+	}))
+}
+
+// Advisory R3-002: DeleteEdge validation parity (empty/oversize
+// identity, bad and unregistered namespaces), absence from
+// BlastRadius after delete, and history retention of the tombstone.
+func TestDeleteEdgeValidationAndAbsence(t *testing.T) {
+	db := cgOpenDB(t)
+	namespace := "cg-deledge"
+	cgRegister(t, namespace)
+	edge := codegraph.Edge{From: "A", To: "B", Type: "calls", Provenance: "parsed"}
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		return codegraph.PutEdge(tx, namespace, edge)
+	}))
+	var edgeKey string
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		seq, errSeek := tx.SeekRecordIndex([]byte(codegraph.EdgesBucketName(namespace)), []byte(edges.IndexByFrom), []byte("A"))
+		require.NoError(t, errSeek)
+		for k := range seq {
+			edgeKey = string(k)
+		}
+		return nil
+	}))
+	require.NotEmpty(t, edgeKey)
+	big := strings.Repeat("x", gneiss.MaxKeySize+1)
+	for _, tc := range []struct {
+		name      string
+		namespace string
+		from      string
+		want      error
+	}{
+		{"empty from", namespace, "", edges.ErrEmptyEdgeField},
+		{"oversize from", namespace, big, edges.ErrEdgeValueTooLarge},
+		{"history-prefixed ns", "_history_foo", "A", codegraph.ErrReservedNamespace},
+		{"unregistered ns", "cg-deledge-unreg", "A", index.ErrNoSuchIndex},
+	} {
+		errDelete := db.Update(func(tx *gneiss.Tx) error {
+			return codegraph.DeleteEdge(tx, tc.namespace, tc.from, "B", "calls")
+		})
+		require.True(t, errors.Is(errDelete, tc.want), "%s: got %v want %v", tc.name, errDelete, tc.want)
+	}
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		return codegraph.DeleteEdge(tx, namespace, "A", "B", "calls")
+	}))
+	require.Empty(t, cgBlastRadius(t, db, namespace, "B"), "deleted edge must leave blast radius")
+	require.NoError(t, db.View(func(tx *gneiss.Tx) error {
+		rec, seq, errLatest := history.Latest(tx, string(codegraph.EdgesBucketName(namespace)), edgeKey)
+		require.NoError(t, errLatest)
+		require.Equal(t, uint64(1), seq, "history retains the last live version after tombstone")
+		fields, errDecode := records.DecodePayload(rec.Data)
+		require.NoError(t, errDecode)
+		require.Equal(t, "parsed", fields["provenance"])
+		return nil
+	}))
+}
+
+// Advisory R3-003: a self-loop is stored as data — visible via
+// OutEdges/InEdges — even though BlastRadius excludes the target
+// itself from its own radius.
+func TestSelfLoopStoredAsData(t *testing.T) {
+	db := cgOpenDB(t)
+	namespace := "cg-selfloop"
+	cgRegister(t, namespace)
+	loop := codegraph.Edge{From: "X", To: "X", Type: "calls", Provenance: "parsed"}
+	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
+		return codegraph.PutEdge(tx, namespace, loop)
+	}))
+	require.Equal(t, []codegraph.Edge{loop}, cgOutEdges(t, db, namespace, "X"))
+	require.Equal(t, []codegraph.Edge{loop}, cgInEdges(t, db, namespace, "X"))
+	require.Empty(t, cgBlastRadius(t, db, namespace, "X"))
+}
