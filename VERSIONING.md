@@ -39,6 +39,14 @@ The owner declares one scope line per MINOR before its first tag. Open:
   edges primitive, node deletion). Anything outside that list
   opens `2.5`. Owner-declared 2026-12-30; tagged `v2.4.0` (GitHub release
   with windows/amd64 binary + `SHA256SUMS.txt`).
+- `2.5`: wiki domain schema — page records over the substrate
+  primitives (path identity, inline body with computed provenance
+  hash, by_path/by_status/by_tag indexes, tombstone delete),
+  wikilinks over the edges primitive (atomic whole-set replace,
+  consumer-fed link values), and positional FTS over page fields
+  (composed index, deterministic path rowids, lifecycle coupled
+  to page writes). Anything outside that list opens `2.6`.
+  Owner-declared 2026-12-30.
 
 ## Single source of truth
 
