@@ -149,13 +149,16 @@ const (
 // owns from the namespace itself.
 const pagesBucketSuffix = "_pages"
 
-// Derived-bucket prefixes owned by the history substrate
-// (history.HistoryBucketName / ManifestBucketName). A namespace
+// Derived-bucket prefixes owned by the history substrate,
+// mechanically derived from its bucket constructors so a
+// substrate prefix change moves this guard with it (R2-003):
+// HistoryBucketName("") is exactly "_history_" and
+// ManifestBucketName("") is exactly "_manifest_". A namespace
 // deriving a bucket with either prefix would alias a history or
 // manifest bucket, so namespaceBuckets refuses it fail-closed.
-const (
-	historyBucketPrefix  = "_history_"
-	manifestBucketPrefix = "_manifest_"
+var (
+	historyBucketPrefix  = string(history.HistoryBucketName(""))
+	manifestBucketPrefix = string(history.ManifestBucketName(""))
 )
 
 // Payload field names in the canonical-CBOR page records. The
@@ -384,46 +387,103 @@ func validateStringField(fieldName, value string, required bool) error {
 	return nil
 }
 
+// pageFieldKind classifies one payload field in pageFields.
+type pageFieldKind int
+
+const (
+	pageFieldKindString pageFieldKind = iota
+	pageFieldKindTimeMs
+	pageFieldKindStringList
+	pageFieldKindUint64
+)
+
+// pageFieldSpec is one entry of the single page payload inventory
+// (R2-002): every payload field except Body and BodySHA256
+// appears exactly once in pageFields, and encode, decode, and
+// validation all iterate that one table. Body stays outside the
+// table — it is uncapped payload bytes, never key-validated —
+// and BodySHA256 stays outside because the stored value is
+// always the hash PutPage computes, never the caller-supplied
+// Page field. required marks the string fields validation
+// refuses when empty (Path, Title, Status). Table order is
+// load-bearing for validation and decode first-error
+// precedence: validated string fields first, then times, then
+// lists, then fts_rowid.
+type pageFieldSpec struct {
+	payloadKey string
+	kind       pageFieldKind
+	required   bool
+	getString  func(Page) string
+	setString  func(*Page, string)
+	getTime    func(Page) time.Time
+	setTime    func(*Page, time.Time)
+	getList    func(Page) []string
+	setList    func(*Page, []string)
+	setUint64  func(*Page, uint64)
+}
+
+func stringPageField(payloadKey string, required bool, getString func(Page) string, setString func(*Page, string)) pageFieldSpec {
+	return pageFieldSpec{payloadKey: payloadKey, kind: pageFieldKindString, required: required, getString: getString, setString: setString}
+}
+
+func timePageField(payloadKey string, getTime func(Page) time.Time, setTime func(*Page, time.Time)) pageFieldSpec {
+	return pageFieldSpec{payloadKey: payloadKey, kind: pageFieldKindTimeMs, getTime: getTime, setTime: setTime}
+}
+
+func stringListPageField(payloadKey string, getList func(Page) []string, setList func(*Page, []string)) pageFieldSpec {
+	return pageFieldSpec{payloadKey: payloadKey, kind: pageFieldKindStringList, getList: getList, setList: setList}
+}
+
+func uint64PageField(payloadKey string, setUint64 func(*Page, uint64)) pageFieldSpec {
+	return pageFieldSpec{payloadKey: payloadKey, kind: pageFieldKindUint64, setUint64: setUint64}
+}
+
+// pageFields is the one schema inventory driving encode, decode,
+// and validation (R2-002). Adding a payload field is one entry
+// here; Body and BodySHA256 are special-cased in encode/decode
+// for the reasons on pageFieldSpec.
+var pageFields = []pageFieldSpec{
+	stringPageField(fieldPath, true, func(page Page) string { return page.Path }, func(page *Page, value string) { page.Path = value }),
+	stringPageField(fieldTitle, true, func(page Page) string { return page.Title }, func(page *Page, value string) { page.Title = value }),
+	stringPageField(fieldType, false, func(page Page) string { return page.Type }, func(page *Page, value string) { page.Type = value }),
+	stringPageField(fieldStatus, true, func(page Page) string { return page.Status }, func(page *Page, value string) { page.Status = value }),
+	stringPageField(fieldOrigin, false, func(page Page) string { return page.Origin }, func(page *Page, value string) { page.Origin = value }),
+	stringPageField(fieldPendingID, false, func(page Page) string { return page.PendingID }, func(page *Page, value string) { page.PendingID = value }),
+	stringPageField(fieldAuditVerdict, false, func(page Page) string { return page.AuditVerdict }, func(page *Page, value string) { page.AuditVerdict = value }),
+	stringPageField(fieldSource, false, func(page Page) string { return page.Source }, func(page *Page, value string) { page.Source = value }),
+	stringPageField(fieldCitationURL, false, func(page Page) string { return page.CitationURL }, func(page *Page, value string) { page.CitationURL = value }),
+	timePageField(fieldCreated, func(page Page) time.Time { return page.Created }, func(page *Page, value time.Time) { page.Created = value }),
+	timePageField(fieldUpdated, func(page Page) time.Time { return page.Updated }, func(page *Page, value time.Time) { page.Updated = value }),
+	timePageField(fieldPendingAt, func(page Page) time.Time { return page.PendingAt }, func(page *Page, value time.Time) { page.PendingAt = value }),
+	timePageField(fieldAudited, func(page Page) time.Time { return page.AuditedAt }, func(page *Page, value time.Time) { page.AuditedAt = value }),
+	stringListPageField(fieldTags, func(page Page) []string { return page.Tags }, func(page *Page, values []string) { page.Tags = values }),
+	stringListPageField(fieldLinks, func(page Page) []string { return page.Links }, func(page *Page, values []string) { page.Links = values }),
+	stringListPageField(fieldSourcePaths, func(page Page) []string { return page.SourcePaths }, func(page *Page, values []string) { page.SourcePaths = values }),
+	stringListPageField(fieldSources, func(page Page) []string { return page.Sources }, func(page *Page, values []string) { page.Sources = values }),
+	uint64PageField(fieldFTSRowID, func(page *Page, value uint64) { page.FTSRowID = value }),
+}
+
 // validatePageFields checks one page's schema fields before
-// anything is read or written. Path, Title, and Status are
-// required; every other string field and every list entry shares
-// the engine key limit. Body is deliberately uncapped (payload
-// bytes, not a key), and BodySHA256 is not size-checked here — the
-// put separately compares a non-empty supplied hash against the
-// computed one. Path shape beyond non-empty/size is consumer
-// territory (producer slug rules stay in Crystallize).
+// anything is read or written, iterating pageFields: Path,
+// Title, and Status are required; every other string field and
+// every list entry shares the engine key limit. Body is
+// deliberately uncapped (payload bytes, not a key) and stays
+// outside pageFields, and BodySHA256 is not size-checked here —
+// the put separately compares a non-empty supplied hash against
+// the computed one. Path shape beyond non-empty/size is
+// consumer territory (producer slug rules stay in Crystallize).
 func validatePageFields(page Page) error {
-	for _, field := range []struct {
-		name     string
-		value    string
-		required bool
-	}{
-		{fieldPath, page.Path, true},
-		{fieldTitle, page.Title, true},
-		{fieldType, page.Type, false},
-		{fieldStatus, page.Status, true},
-		{fieldOrigin, page.Origin, false},
-		{fieldPendingID, page.PendingID, false},
-		{fieldAuditVerdict, page.AuditVerdict, false},
-		{fieldSource, page.Source, false},
-		{fieldCitationURL, page.CitationURL, false},
-	} {
-		if errField := validateStringField(field.name, field.value, field.required); errField != nil {
-			return errField
-		}
-	}
-	for _, listField := range []struct {
-		name   string
-		values []string
-	}{
-		{fieldTags, page.Tags},
-		{fieldLinks, page.Links},
-		{fieldSourcePaths, page.SourcePaths},
-		{fieldSources, page.Sources},
-	} {
-		for entryIndex, entry := range listField.values {
-			if errField := validateStringField(fmt.Sprintf("%s[%d]", listField.name, entryIndex), entry, false); errField != nil {
+	for _, field := range pageFields {
+		switch field.kind {
+		case pageFieldKindString:
+			if errField := validateStringField(field.payloadKey, field.getString(page), field.required); errField != nil {
 				return errField
+			}
+		case pageFieldKindStringList:
+			for entryIndex, entry := range field.getList(page) {
+				if errField := validateStringField(fmt.Sprintf("%s[%d]", field.payloadKey, entryIndex), entry, false); errField != nil {
+					return errField
+				}
 			}
 		}
 	}
@@ -471,28 +531,27 @@ func listPayloadValue(values []string) any {
 // byte-identically. The stored body_sha256 is always the computed
 // hash and the stored fts_rowid always the computed rowid.
 func encodePagePayload(page Page, computedHash string, computedRowID uint64) ([]byte, error) {
-	return records.EncodePayload(map[string]any{
-		fieldPath:         page.Path,
-		fieldTitle:        page.Title,
-		fieldType:         page.Type,
-		fieldTags:         listPayloadValue(page.Tags),
-		fieldLinks:        listPayloadValue(page.Links),
-		fieldCreated:      timeToMs(page.Created),
-		fieldUpdated:      timeToMs(page.Updated),
-		fieldStatus:       page.Status,
-		fieldOrigin:       page.Origin,
-		fieldPendingID:    page.PendingID,
-		fieldPendingAt:    timeToMs(page.PendingAt),
-		fieldAudited:      timeToMs(page.AuditedAt),
-		fieldAuditVerdict: page.AuditVerdict,
-		fieldSource:       page.Source,
-		fieldSourcePaths:  listPayloadValue(page.SourcePaths),
-		fieldSources:      listPayloadValue(page.Sources),
-		fieldCitationURL:  page.CitationURL,
-		fieldBody:         page.Body,
-		fieldBodySHA256:   computedHash,
-		fieldFTSRowID:     computedRowID,
-	})
+	payload := make(map[string]any, len(pageFields)+2)
+	for _, field := range pageFields {
+		switch field.kind {
+		case pageFieldKindString:
+			payload[field.payloadKey] = field.getString(page)
+		case pageFieldKindTimeMs:
+			payload[field.payloadKey] = timeToMs(field.getTime(page))
+		case pageFieldKindStringList:
+			payload[field.payloadKey] = listPayloadValue(field.getList(page))
+		case pageFieldKindUint64:
+			// The stored rowid is always the PutPage-computed
+			// value, never the caller-supplied Page field.
+			payload[field.payloadKey] = computedRowID
+		}
+	}
+	// Body and BodySHA256 stay outside pageFields (see
+	// pageFieldSpec): Body is uncapped payload bytes, and the
+	// stored hash is always the PutPage-computed value.
+	payload[fieldBody] = page.Body
+	payload[fieldBodySHA256] = computedHash
+	return records.EncodePayload(payload)
 }
 
 // payloadStringField reads one owned string field: absent is
@@ -600,76 +659,58 @@ func decodePagePayload(raw []byte) (Page, error) {
 		return Page{}, fmt.Errorf("%w: %v", ErrCorruptPage, errDecode)
 	}
 	var page Page
-	var storedBodyHash string
-	var bodyHashPresent bool
-	owned := []struct {
-		name   string
-		target *string
-	}{
-		{fieldPath, &page.Path},
-		{fieldTitle, &page.Title},
-		{fieldType, &page.Type},
-		{fieldStatus, &page.Status},
-		{fieldOrigin, &page.Origin},
-		{fieldPendingID, &page.PendingID},
-		{fieldAuditVerdict, &page.AuditVerdict},
-		{fieldSource, &page.Source},
-		{fieldCitationURL, &page.CitationURL},
-		{fieldBody, &page.Body},
-		{fieldBodySHA256, &storedBodyHash},
-	}
-	for _, ownedField := range owned {
-		textValue, present, errField := payloadStringField(fields, ownedField.name)
-		if errField != nil {
-			return Page{}, fmt.Errorf("%w: %v", ErrCorruptPage, errField)
+	var storedRowID uint64
+	var rowIDPresent bool
+	var rowIDErr error
+	for _, field := range pageFields {
+		switch field.kind {
+		case pageFieldKindString:
+			textValue, _, errField := payloadStringField(fields, field.payloadKey)
+			if errField != nil {
+				return Page{}, fmt.Errorf("%w: %v", ErrCorruptPage, errField)
+			}
+			field.setString(&page, textValue)
+		case pageFieldKindTimeMs:
+			msValue, _, errField := payloadInt64Field(fields, field.payloadKey)
+			if errField != nil {
+				return Page{}, fmt.Errorf("%w: %v", ErrCorruptPage, errField)
+			}
+			field.setTime(&page, timeFromMs(msValue))
+		case pageFieldKindStringList:
+			listValues, errField := payloadStringListField(fields, field.payloadKey)
+			if errField != nil {
+				return Page{}, fmt.Errorf("%w: %v", ErrCorruptPage, errField)
+			}
+			field.setList(&page, listValues)
+		case pageFieldKindUint64:
+			// fts_rowid is read here but judged after the
+			// body-hash checks below, preserving the
+			// pre-refactor corrupt precedence (hash first).
+			storedRowID, rowIDPresent, rowIDErr = payloadUint64Field(fields, field.payloadKey)
+			field.setUint64(&page, storedRowID)
 		}
-		if ownedField.name == fieldBodySHA256 {
-			bodyHashPresent = present
-		}
-		*ownedField.target = textValue
 	}
-	ownedTimes := []struct {
-		name   string
-		target *time.Time
-	}{
-		{fieldCreated, &page.Created},
-		{fieldUpdated, &page.Updated},
-		{fieldPendingAt, &page.PendingAt},
-		{fieldAudited, &page.AuditedAt},
+	// Body and BodySHA256 stay outside pageFields (see
+	// pageFieldSpec): body rides uncapped, and the stored hash
+	// is verified against the computed one below.
+	bodyText, _, errBody := payloadStringField(fields, fieldBody)
+	if errBody != nil {
+		return Page{}, fmt.Errorf("%w: %v", ErrCorruptPage, errBody)
 	}
-	for _, ownedTime := range ownedTimes {
-		msValue, _, errField := payloadInt64Field(fields, ownedTime.name)
-		if errField != nil {
-			return Page{}, fmt.Errorf("%w: %v", ErrCorruptPage, errField)
-		}
-		*ownedTime.target = timeFromMs(msValue)
-	}
-	ownedLists := []struct {
-		name   string
-		target *[]string
-	}{
-		{fieldTags, &page.Tags},
-		{fieldLinks, &page.Links},
-		{fieldSourcePaths, &page.SourcePaths},
-		{fieldSources, &page.Sources},
-	}
-	for _, ownedList := range ownedLists {
-		values, errField := payloadStringListField(fields, ownedList.name)
-		if errField != nil {
-			return Page{}, fmt.Errorf("%w: %v", ErrCorruptPage, errField)
-		}
-		*ownedList.target = values
+	page.Body = bodyText
+	storedBodyHash, bodyHashPresent, errHash := payloadStringField(fields, fieldBodySHA256)
+	if errHash != nil {
+		return Page{}, fmt.Errorf("%w: %v", ErrCorruptPage, errHash)
 	}
 	computedHash := computeBodyHash(page.Body)
 	if bodyHashPresent && storedBodyHash != computedHash {
 		return Page{}, fmt.Errorf("%w: body_sha256 %q disagrees with computed %q", ErrCorruptPage, storedBodyHash, computedHash)
 	}
 	page.BodySHA256 = computedHash
-	computedRowID := RowIDForPath(page.Path)
-	storedRowID, rowIDPresent, errField := payloadUint64Field(fields, fieldFTSRowID)
-	if errField != nil {
-		return Page{}, fmt.Errorf("%w: %v", ErrCorruptPage, errField)
+	if rowIDErr != nil {
+		return Page{}, fmt.Errorf("%w: %v", ErrCorruptPage, rowIDErr)
 	}
+	computedRowID := RowIDForPath(page.Path)
 	if rowIDPresent && storedRowID != computedRowID {
 		return Page{}, fmt.Errorf("%w: fts_rowid %d disagrees with computed %d", ErrCorruptPage, storedRowID, computedRowID)
 	}
@@ -677,30 +718,42 @@ func decodePagePayload(raw []byte) (Page, error) {
 	return page, nil
 }
 
-// findPageByPath resolves the live record for path through the
-// by_path index. Found=false means no such page (a clean miss,
-// never an error). A corrupt payload decoded before the match
-// fails closed. Undeclared namespaces fail closed via
-// SeekRecordIndex with index.ErrNoSuchIndex.
-func findPageByPath(tx *gneiss.Tx, pagesBucket, path string) (records.Record, bool, error) {
+// resolvePageByPath is the one seek+fetch+decode+match resolver
+// shared by findPageByPath (write-path identity) and GetPage
+// (read), so the corrupt-before-match fail-closed rule lives in
+// exactly one place (R2-001): a corrupt payload decoded before
+// the match fails closed instead of being skipped. Found=false
+// means no such page (a clean miss, never an error). Errors are
+// returned bare; each caller wraps them under its own op.
+// Undeclared namespaces fail closed via SeekRecordIndex with
+// index.ErrNoSuchIndex.
+func resolvePageByPath(tx *gneiss.Tx, pagesBucket, path string) (records.Record, Page, bool, error) {
 	keys, errSeek := tx.SeekRecordIndex([]byte(pagesBucket), []byte(IndexByPath), []byte(path))
 	if errSeek != nil {
-		return records.Record{}, false, errSeek
+		return records.Record{}, Page{}, false, errSeek
 	}
 	for key := range keys {
 		rec, errGet := tx.GetRecord([]byte(pagesBucket), append([]byte(nil), key...))
 		if errGet != nil {
-			return records.Record{}, false, errGet
+			return records.Record{}, Page{}, false, errGet
 		}
 		storedPage, errDecode := decodePagePayload(rec.Data)
 		if errDecode != nil {
-			return records.Record{}, false, errDecode
+			return records.Record{}, Page{}, false, errDecode
 		}
 		if storedPage.Path == path {
-			return rec, true, nil
+			return rec, storedPage, true, nil
 		}
 	}
-	return records.Record{}, false, nil
+	return records.Record{}, Page{}, false, nil
+}
+
+// findPageByPath resolves the live record for path through the
+// by_path index, discarding the decoded page (write paths need
+// the record identity only). See resolvePageByPath.
+func findPageByPath(tx *gneiss.Tx, pagesBucket, path string) (records.Record, bool, error) {
+	rec, _, found, errResolve := resolvePageByPath(tx, pagesBucket, path)
+	return rec, found, errResolve
 }
 
 // PutPage stores page in namespace in the SAME tx as its index
@@ -917,22 +970,12 @@ func GetPage(tx *gneiss.Tx, namespace, path string) (Page, bool, error) {
 		}
 		return Page{}, false, nil
 	}
-	keys, errSeek := tx.SeekRecordIndex([]byte(pagesBucket), []byte(IndexByPath), []byte(path))
-	if errSeek != nil {
-		return Page{}, false, gneiss.WrapE2(op, []byte(pagesBucket), []byte(IndexByPath), errSeek)
+	_, storedPage, found, errResolve := resolvePageByPath(tx, pagesBucket, path)
+	if errResolve != nil {
+		return Page{}, false, gneiss.WrapE2(op, []byte(pagesBucket), []byte(IndexByPath), errResolve)
 	}
-	for key := range keys {
-		rec, errGet := tx.GetRecord([]byte(pagesBucket), append([]byte(nil), key...))
-		if errGet != nil {
-			return Page{}, false, gneiss.WrapE2(op, []byte(pagesBucket), []byte(IndexByPath), errGet)
-		}
-		storedPage, errDecode := decodePagePayload(rec.Data)
-		if errDecode != nil {
-			return Page{}, false, gneiss.WrapE2(op, []byte(pagesBucket), []byte(IndexByPath), errDecode)
-		}
-		if storedPage.Path == path {
-			return storedPage, true, nil
-		}
+	if !found {
+		return Page{}, false, nil
 	}
-	return Page{}, false, nil
+	return storedPage, true, nil
 }
