@@ -37,7 +37,8 @@ The owner declares one scope line per MINOR before its first tag. Open:
   provenance, graph edges, blast-radius traversal) and its
   directive hardening (substrate-prefix namespace guard in the
   edges primitive, node deletion). Anything outside that list
-  opens `2.5`. Owner-declared 2026-12-30.
+  opens `2.5`. Owner-declared 2026-12-30; tagged `v2.4.0` (GitHub release
+  with windows/amd64 binary + `SHA256SUMS.txt`).
 
 ## Single source of truth
 
@@ -88,18 +89,21 @@ as follow-up, never snuck into this change.
 
 ## Standing record (living checklist)
 
-Current release = **v2.3.0** (first substrate line; tagged 2026-12-17,
+Current release = **v2.4.0** (graph substrate line; tagged 2026-12-30,
 GitHub release published).
 
-- [x] Owner ratifies the `2.3` scope line proposed above.
-  Owner-ratified 2026-12-17.
+- [x] Owner declares the `2.4` scope line proposed above.
+  Owner-declared 2026-12-30.
 - [x] Release commit: `version.go` bump +
-  `CHANGELOG/CHANGELOG-2.3.0.md` (merged via PR #86, merge commit
-  `8e7384c`).
+  `CHANGELOG/CHANGELOG-2.4.0.md` (merged via PR #106, merge commit
+  `68034e8`).
 - [x] `main` equals the reviewed SHA (no extra commits in between).
-- [x] Tag `v2.3.0` on that SHA + push the tag.
+- [x] Tag `v2.4.0` on that SHA + push the tag.
 - [x] GitHub release: binaries + `SHA256SUMS.txt`, hashes read back
   (asset digests verified against the locally built binary).
 - [x] Announce the URL+sha
-  (https://github.com/Seinra/Gneiss/releases/tag/v2.3.0;
-  `gneiss.exe` sha256:88b917beff864d4d40860c4f75af937a1f166d68916ef4487dbc2391b00d77c7).
+  (https://github.com/Seinra/Gneiss/releases/tag/v2.4.0;
+  `gneiss.exe` sha256:47035b08df42198a81e2a3b05803fd8fd3f305cb2fcf2a48431a829c36581fac).
+
+Previous release: v2.3.0 (substrate line, 2026-12-17) — see
+`CHANGELOG/CHANGELOG-2.3.0.md`.
