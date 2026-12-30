@@ -41,8 +41,10 @@
 // ingested_at (Unix nanoseconds UTC). Decode fails closed with
 // ErrCorruptQuad on mistyped/missing fields, malformed quad JSON,
 // or a stored id that disagrees with the recomputed identity.
-// Unknown extra keys are tolerated so older readers survive
-// additive payload fields.
+// Unknown extra CBOR envelope keys are tolerated so older
+// readers survive additive payload fields, but the quad JSON
+// itself decodes strictly: any unknown quad field fails closed
+// with ErrCorruptQuad.
 //
 // Validation fails closed BEFORE anything is read or written
 // (rejected puts leave the store unchanged): empty Subject.ID,
@@ -52,14 +54,18 @@
 // wiki; GetQuad is a clean miss (found=false, nil error) for
 // unknown, empty, or oversize ids — such ids can never have been
 // stored — after verifying the namespace is declared.
+//
+// orphan: follow-up T3/T5 (greenfield package; first production caller lands with projections/replace or Crystallize fixture adoption)
 package onto
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strings"
 	"time"
@@ -296,9 +302,12 @@ func encodeQuadPayload(id string, canonicalJSON []byte, ingestedAt time.Time) ([
 // decodeQuadPayload inverts encodeQuadPayload. Mistyped or missing
 // fields, malformed quad JSON, an invalid stored quad, or a stored
 // id disagreeing with the recomputed identity fail closed with
-// ErrCorruptQuad. Unknown extra keys are tolerated so older
-// readers survive additive payload fields. A zero RecordedAt
-// decodes back to time.Time{} exactly (S5 round-trip).
+// ErrCorruptQuad. The quad JSON decodes strictly
+// (DisallowUnknownFields): any unknown quad field is corrupt;
+// unknown extra CBOR envelope keys are tolerated. A zero
+// RecordedAt decodes back to time.Time{} exactly (S5
+// round-trip); a non-zero RecordedAt is normalized to UTC with
+// its instant preserved.
 func decodeQuadPayload(raw []byte) (StoredQuad, error) {
 	fields, errDecode := records.DecodePayload(raw)
 	if errDecode != nil {
@@ -329,14 +338,21 @@ func decodeQuadPayload(raw []byte) (StoredQuad, error) {
 		return StoredQuad{}, errIngested
 	}
 	var quad Quad
-	if errUnmarshal := json.Unmarshal(quadJSON, &quad); errUnmarshal != nil {
-		return StoredQuad{}, fmt.Errorf("%w: quad: %v", ErrCorruptQuad, errUnmarshal)
+	decoder := json.NewDecoder(bytes.NewReader(quadJSON))
+	decoder.DisallowUnknownFields()
+	if errDecode := decoder.Decode(&quad); errDecode != nil {
+		return StoredQuad{}, fmt.Errorf("%w: quad: %v", ErrCorruptQuad, errDecode)
+	}
+	if errTrailing := decoder.Decode(&struct{}{}); errTrailing != io.EOF {
+		return StoredQuad{}, fmt.Errorf("%w: quad: trailing bytes after value", ErrCorruptQuad)
 	}
 	if errValidate := validateQuad(quad); errValidate != nil {
 		return StoredQuad{}, fmt.Errorf("%w: %v", ErrCorruptQuad, errValidate)
 	}
 	if quad.Provenance.RecordedAt.IsZero() {
 		quad.Provenance.RecordedAt = time.Time{}
+	} else {
+		quad.Provenance.RecordedAt = quad.Provenance.RecordedAt.UTC()
 	}
 	recomputed := quadIdentity(mustMarshalCanonical(quad))
 	if recomputed != id {
