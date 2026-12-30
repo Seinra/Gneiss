@@ -46,6 +46,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	gneiss "github.com/Seinra/gneiss/v2"
@@ -59,6 +60,17 @@ const (
 	IndexByFrom = "by_from"
 	IndexByTo   = "by_to"
 	IndexByType = "by_type"
+)
+
+// Substrate bucket prefixes a direct edges namespace may never
+// carry: history.HistoryBucketName(namespace) is literally
+// "_history_"+namespace (and the manifest bucket follows the same
+// derived-name pattern), so a namespace with either prefix would
+// alias live edge rows into another namespace's version/manifest
+// bucket. Parity with codegraph.namespaceBuckets (T4).
+const (
+	historyBucketPrefix  = "_history_"
+	manifestBucketPrefix = "_manifest_"
 )
 
 // Payload field names in the canonical-CBOR edge record Data. The
@@ -76,7 +88,9 @@ var (
 	// unpartitioned edge row would mix domains in one bucket.
 	ErrEmptyNamespace = errors.New("edges: empty namespace")
 	// ErrReservedNamespace refuses namespaces owned by the substrate
-	// itself (the record-index root, the schema-snapshot bucket).
+	// itself (the record-index root, the schema-snapshot bucket) and
+	// namespaces carrying the _history_/_manifest_ bucket prefixes,
+	// which would alias another namespace's derived buckets.
 	ErrReservedNamespace = errors.New("edges: reserved namespace")
 	// ErrEmptyEdgeField refuses edges (or delete identities) with an
 	// empty from/to/type: an empty endpoint can never be indexed, so
@@ -163,6 +177,8 @@ func validateNamespaceShape(namespace string) error {
 	case namespace == "":
 		return ErrEmptyNamespace
 	case namespace == index.RootBucket || namespace == records.SchemaBucketName:
+		return fmt.Errorf("%w: %s", ErrReservedNamespace, namespace)
+	case strings.HasPrefix(namespace, historyBucketPrefix) || strings.HasPrefix(namespace, manifestBucketPrefix):
 		return fmt.Errorf("%w: %s", ErrReservedNamespace, namespace)
 	case len(namespace) > gneiss.MaxKeySize:
 		return fmt.Errorf("%w: namespace exceeds %d bytes", ErrEdgeValueTooLarge, gneiss.MaxKeySize)
