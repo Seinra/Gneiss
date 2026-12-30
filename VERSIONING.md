@@ -30,6 +30,14 @@ The owner declares one scope line per MINOR before its first tag. Open:
   query builder, vector sidecar + W14. Anything outside that list opens
   `2.4`. Owner-ratified 2026-12-17; tagged `v2.3.0` (GitHub release
   with windows/amd64 binary + `SHA256SUMS.txt`).
+- `2.4`: graph substrate — generic directed-edges primitive
+  (from/to/type identity, provenance as data, by_from/by_to/by_type
+  indexes), generic JSONL dump per record type (`Tx.ExportJSONL`,
+  fail-closed), CodeGraph domain schema (stable-ID nodes, file
+  provenance, graph edges, blast-radius traversal) and its
+  directive hardening (substrate-prefix namespace guard in the
+  edges primitive, node deletion). Anything outside that list
+  opens `2.5`. Owner-declared 2026-12-30.
 
 ## Single source of truth
 
