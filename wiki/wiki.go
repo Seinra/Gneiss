@@ -24,7 +24,8 @@
 // is a replace with a new status. DeletePage tombstones the live
 // record (substrate prunes its index rows) with NO history append
 // and NO cascade — history retains the last live version, link
-// edges are never cascaded (T2), and FTS is a later slice.
+// edges are never cascaded (T2), and the page's FTS postings are
+// pruned in the same tx (T3).
 //
 // Links (T2, D3 as refined by the U4.5 contract, acta Log L13):
 // the consumer derives ONE link set per page — caller-declared
@@ -41,18 +42,37 @@
 // dangling-endpoint strings; endpoint existence is never
 // checked (the edges doctrine).
 //
+// FTS (T3, D5): one composed positional index per namespace
+// over Title, Tags, and Body lives in the substrate under the
+// derived <ns>_fts index name (FTSIndexName, wiki/fts.go).
+// Rowids are RowIDForPath(Path) (FNV-1a 64), persisted in the
+// payload as fts_rowid and resolved back to pages through the
+// by_fts_rowid index. PutPage creates the index lazily
+// (idempotent CreateFTSIndex) and indexes the composed text in
+// the SAME tx as the record write and history append;
+// DeletePage prunes the rowid in the same tx as the tombstone.
+// Search/SearchPhrase/SearchQ are candidate generation only, in
+// substrate BM25 order: per-field weights and reranking stay
+// consumer-side (D5), a hit with no live page fails closed with
+// ErrCorruptPage, and snippets are the consumer's job over the
+// resolved Page.
+//
 // Storage layout: each namespace owns two record buckets derived
 // from the namespace (PagesBucketName: <ns>_pages, and
 // LinksBucketName: <ns>_links, the codegraph multi-bucket
-// precedent), mirroring the codegraph bucket-derivation argument.
-// The suffixes are pairwise-distinct fixed strings, so the
-// derivation is injective across bucket kinds and namespaces. A
+// precedent) plus the one substrate FTS index above, mirroring
+// the codegraph bucket-derivation argument. The suffixes
+// (_pages, _links, _fts) are pairwise-distinct fixed strings, so
+// the derivation is injective across bucket kinds and
+// namespaces (the full FTS collision argument lives on
+// FTSIndexName). A
 // namespace whose derived bucket starts with
 // _history_/_manifest_ would alias a history or manifest bucket
 // of another namespace, so namespaceBuckets refuses it
 // fail-closed — applied to BOTH derived names (typed error in
-// operations, panic in Register). The literal "<ns>_pages" and
-// "<ns>_links" names are reserved by this derivation.
+// operations, panic in Register). The literal "<ns>_pages",
+// "<ns>_links", and "<ns>_fts" names are reserved by this
+// derivation.
 // Index definitions are process memory and must be re-declared after
 // every restart (index.Define precedent): Register per process,
 // before any Put or seek.
@@ -60,15 +80,17 @@
 // Payload: canonical CBOR via records.EncodePayload with snake_case
 // keys (path, title, type, tags, links, created, updated, status,
 // origin, pending_id, pending_at, audited, audit_verdict, source,
-// source_paths, sources, citation_url, body, body_sha256). Times
+// source_paths, sources, citation_url, body, body_sha256,
+// fts_rowid). Times
 // ride as int64 Unix milliseconds UTC (zero time encodes 0 and
 // decodes back to time.Time{}). List fields preserve the
 // nil-vs-empty distinction: nil encodes null and decodes to nil,
 // empty non-nil encodes an empty list and decodes non-empty.
 // Decode tolerates missing fields with zero defaults (hand-written
 // rows) but fails closed with ErrCorruptPage on present-but-mistyped
-// fields and on a stored body_sha256 that disagrees with
-// sha256(body); an absent body_sha256 is computed and filled. Index
+// fields, on a stored body_sha256 that disagrees with sha256(body),
+// and on a stored fts_rowid that disagrees with RowIDForPath(path);
+// an absent body_sha256 or fts_rowid is computed and filled. Index
 // extractors decode the full payload, so mistyped rows fail at
 // seed/maintenance time, like codegraph.
 //
@@ -94,6 +116,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -112,6 +135,10 @@ const (
 	IndexByStatus = "by_status"
 	// IndexByTag indexes page records by each payload tag.
 	IndexByTag = "by_tag"
+	// IndexByFTSRowID indexes page records by their decimal
+	// fts_rowid (RowIDForPath of the payload path), so FTS hits
+	// resolve back to live pages.
+	IndexByFTSRowID = "by_fts_rowid"
 )
 
 // pagesBucketSuffix separates the page-record bucket a namespace
@@ -151,6 +178,7 @@ const (
 	fieldCitationURL  = "citation_url"
 	fieldBody         = "body"
 	fieldBodySHA256   = "body_sha256"
+	fieldFTSRowID     = "fts_rowid"
 )
 
 var (
@@ -180,6 +208,10 @@ var (
 	// that disagrees with the hash computed from Body: accepting
 	// it would store provenance the body does not produce.
 	ErrBodyHashMismatch = errors.New("wiki: body hash mismatch")
+	// ErrRowIDMismatch refuses a caller-supplied non-zero
+	// FTSRowID that disagrees with RowIDForPath(Path): accepting
+	// it would detach the page from its deterministic FTS rowid.
+	ErrRowIDMismatch = errors.New("wiki: fts rowid mismatch")
 	// ErrTxNotWritable fails closed when a mutating wiki call runs
 	// in a read tx. Typed so callers match with errors.Is.
 	ErrTxNotWritable = errors.New("wiki: write requires a writable tx")
@@ -195,8 +227,11 @@ var (
 // preserved verbatim (D3); this package never parses links out of
 // Body. BodySHA256 is lowercase hex sha256(Body), populated by
 // PutPage and on every decode; a caller-supplied value must match
-// the computed hash or the put refuses. List fields keep the
-// nil-vs-empty distinction end to end.
+// the computed hash or the put refuses with ErrBodyHashMismatch.
+// FTSRowID is RowIDForPath(Path), populated by PutPage and on
+// every decode; a caller-supplied non-zero value must match the
+// computed rowid or the put refuses with ErrRowIDMismatch. List
+// fields keep the nil-vs-empty distinction end to end.
 type Page struct {
 	Path         string
 	Title        string
@@ -217,6 +252,7 @@ type Page struct {
 	AuditedAt    time.Time
 	Body         string
 	BodySHA256   string
+	FTSRowID     uint64
 }
 
 // PagesBucketName derives the page-record bucket for a namespace.
@@ -251,9 +287,9 @@ func namespaceBuckets(namespace string) (pagesBucket, linksBucket string, errVal
 	return pagesBucket, linksBucket, nil
 }
 
-// Register declares the by_path/by_status/by_tag indexes on the
-// pages bucket and, via edges.Register, the edges indexes on the
-// links bucket for namespace. Re-declaration replaces (the normal
+// Register declares the by_path/by_status/by_tag/by_fts_rowid
+// indexes on the pages bucket and, via edges.Register, the edges
+// indexes on the links bucket for namespace. Re-declaration replaces (the normal
 // restart path: definitions are process memory). It panics on
 // programmer error — empty, reserved, or oversized namespace —
 // mirroring codegraph.Register.
@@ -265,6 +301,7 @@ func Register(namespace string) {
 	index.Define(index.Definition{Name: IndexByPath, Bucket: pagesBucket, Unique: false, Extract: pageIndexExtractor(fieldPath)})
 	index.Define(index.Definition{Name: IndexByStatus, Bucket: pagesBucket, Unique: false, Extract: pageIndexExtractor(fieldStatus)})
 	index.Define(index.Definition{Name: IndexByTag, Bucket: pagesBucket, Unique: false, Extract: pageIndexExtractor(fieldTags)})
+	index.Define(index.Definition{Name: IndexByFTSRowID, Bucket: pagesBucket, Unique: false, Extract: pageIndexExtractor(fieldFTSRowID)})
 	edges.Register(linksBucket)
 }
 
@@ -275,6 +312,7 @@ func Unregister(namespace string) {
 	index.Undefine(pagesBucket, IndexByPath)
 	index.Undefine(pagesBucket, IndexByStatus)
 	index.Undefine(pagesBucket, IndexByTag)
+	index.Undefine(pagesBucket, IndexByFTSRowID)
 	edges.Unregister(string(LinksBucketName(namespace)))
 }
 
@@ -295,6 +333,8 @@ func pageIndexExtractor(field string) index.ExtractFunc {
 			return singleValueOrNil(page.Status), nil
 		case fieldTags:
 			return tagValuesOrNil(page.Tags), nil
+		case fieldFTSRowID:
+			return []string{strconv.FormatUint(page.FTSRowID, 10)}, nil
 		default:
 			return nil, fmt.Errorf("%w: unknown index field %q", ErrCorruptPage, field)
 		}
@@ -418,8 +458,8 @@ func listPayloadValue(values []string) any {
 // encodePagePayload renders the page as canonical CBOR via
 // records.EncodePayload, so identical pages encode
 // byte-identically. The stored body_sha256 is always the computed
-// hash.
-func encodePagePayload(page Page, computedHash string) ([]byte, error) {
+// hash and the stored fts_rowid always the computed rowid.
+func encodePagePayload(page Page, computedHash string, computedRowID uint64) ([]byte, error) {
 	return records.EncodePayload(map[string]any{
 		fieldPath:         page.Path,
 		fieldTitle:        page.Title,
@@ -440,6 +480,7 @@ func encodePagePayload(page Page, computedHash string) ([]byte, error) {
 		fieldCitationURL:  page.CitationURL,
 		fieldBody:         page.Body,
 		fieldBodySHA256:   computedHash,
+		fieldFTSRowID:     computedRowID,
 	})
 }
 
@@ -482,6 +523,34 @@ func payloadInt64Field(fields map[string]any, fieldName string) (int64, bool, er
 	}
 }
 
+// payloadUint64Field reads one owned unsigned-integer field.
+// fts_rowid may exceed int64 range, so CBOR uint64 values are
+// accepted exactly; int64/int values are accepted only when
+// non-negative. Floats, negative values, and every other type
+// are decode errors, never truncated or wrapped.
+func payloadUint64Field(fields map[string]any, fieldName string) (uint64, bool, error) {
+	rawValue, present := fields[fieldName]
+	if !present {
+		return 0, false, nil
+	}
+	switch numericValue := rawValue.(type) {
+	case uint64:
+		return numericValue, true, nil
+	case int64:
+		if numericValue < 0 {
+			return 0, true, fmt.Errorf("field %q is negative", fieldName)
+		}
+		return uint64(numericValue), true, nil
+	case int:
+		if numericValue < 0 {
+			return 0, true, fmt.Errorf("field %q is negative", fieldName)
+		}
+		return uint64(numericValue), true, nil
+	default:
+		return 0, true, fmt.Errorf("field %q is not an integer", fieldName)
+	}
+}
+
 // payloadStringListField reads one owned list field, preserving
 // the nil-vs-empty distinction: absent and CBOR-null decode to
 // nil; an empty encoded list decodes to a non-empty empty slice.
@@ -509,8 +578,10 @@ func payloadStringListField(fields map[string]any, fieldName string) ([]string, 
 // default to zero values (hand-written rows tolerated);
 // present-but-mistyped fields fail closed with ErrCorruptPage. An
 // absent body_sha256 is computed from body and filled; a present
-// one must equal the computed hash or the payload is corrupt.
-// Unknown extra keys are tolerated so older readers survive
+// one must equal the computed hash or the payload is corrupt. An
+// absent fts_rowid is filled with RowIDForPath(path); a present
+// one must equal it or the payload is corrupt. Unknown extra keys
+// are tolerated so older readers survive
 // additive payload fields.
 func decodePagePayload(raw []byte) (Page, error) {
 	fields, errDecode := records.DecodePayload(raw)
@@ -583,6 +654,15 @@ func decodePagePayload(raw []byte) (Page, error) {
 		return Page{}, fmt.Errorf("%w: body_sha256 %q disagrees with computed %q", ErrCorruptPage, storedBodyHash, computedHash)
 	}
 	page.BodySHA256 = computedHash
+	computedRowID := RowIDForPath(page.Path)
+	storedRowID, rowIDPresent, errField := payloadUint64Field(fields, fieldFTSRowID)
+	if errField != nil {
+		return Page{}, fmt.Errorf("%w: %v", ErrCorruptPage, errField)
+	}
+	if rowIDPresent && storedRowID != computedRowID {
+		return Page{}, fmt.Errorf("%w: fts_rowid %d disagrees with computed %d", ErrCorruptPage, storedRowID, computedRowID)
+	}
+	page.FTSRowID = computedRowID
 	return page, nil
 }
 
@@ -619,8 +699,18 @@ func findPageByPath(tx *gneiss.Tx, pagesBucket, path string) (records.Record, bo
 // path replaces that record in place (PutRecord preserving the
 // record, envelope UpdatedAt refreshed) and the row count does not
 // grow. A non-empty page.BodySHA256 must equal the computed hash
-// or the put refuses with ErrBodyHashMismatch. Requires a write
-// tx and a prior Register.
+// or the put refuses with ErrBodyHashMismatch. A non-zero
+// page.FTSRowID must equal RowIDForPath(Path) or the put refuses
+// with ErrRowIDMismatch; the stored payload always carries the
+// computed rowid. After the record write and the history append,
+// in the SAME tx, the page is FTS-indexed under its rowid over
+// the composed Title+Tags+Body text (with over-limit token runs
+// segmented for the substrate term-key bound — see
+// ftsIndexableText in wiki/fts.go) (the index is created lazily
+// and idempotently here): if the FTS step fails, PutPage returns
+// the wrapped substrate error and the caller returning it from
+// its Update closure rolls the record, history, and postings
+// back together. Requires a write tx and a prior Register.
 func PutPage(tx *gneiss.Tx, namespace string, page Page) (string, error) {
 	const op = "wiki-put-page"
 	pagesBucket, _, errValidate := namespaceBuckets(namespace)
@@ -638,7 +728,12 @@ func PutPage(tx *gneiss.Tx, namespace string, page Page) (string, error) {
 		return "", gneiss.WrapE2(op, []byte(pagesBucket), nil,
 			fmt.Errorf("%w: supplied %q, computed %q", ErrBodyHashMismatch, page.BodySHA256, computedHash))
 	}
-	payload, errEncode := encodePagePayload(page, computedHash)
+	computedRowID := RowIDForPath(page.Path)
+	if page.FTSRowID != 0 && page.FTSRowID != computedRowID {
+		return "", gneiss.WrapE2(op, []byte(pagesBucket), nil,
+			fmt.Errorf("%w: supplied %d, computed %d", ErrRowIDMismatch, page.FTSRowID, computedRowID))
+	}
+	payload, errEncode := encodePagePayload(page, computedHash, computedRowID)
 	if errEncode != nil {
 		return "", gneiss.WrapE2(op, []byte(pagesBucket), nil, errEncode)
 	}
@@ -664,6 +759,13 @@ func PutPage(tx *gneiss.Tx, namespace string, page Page) (string, error) {
 	if _, errAppend := history.Append(tx, pagesBucket, stored); errAppend != nil {
 		return "", gneiss.WrapE2(op, []byte(pagesBucket), nil, errAppend)
 	}
+	ftsName := FTSIndexName(namespace)
+	if errCreate := tx.CreateFTSIndex(ftsName); errCreate != nil {
+		return "", gneiss.WrapE2(op, []byte(pagesBucket), ftsName, errCreate)
+	}
+	if errIndex := tx.FTSIndex(ftsName, computedRowID, ftsIndexableText(composedFTSText(page))); errIndex != nil {
+		return "", gneiss.WrapE2(op, []byte(pagesBucket), ftsName, errIndex)
+	}
 	return computedHash, nil
 }
 
@@ -682,8 +784,16 @@ func PutPage(tx *gneiss.Tx, namespace string, page Page) (string, error) {
 // Links are NOT cascaded: PutPage/DeletePage never touch the
 // links bucket. Link edges stay stored as dangling-endpoint
 // data when a page is deleted (T2, D3); removing them is
-// explicit consumer behavior (DeleteLink/ReplaceLinks). No FTS
-// posting is touched either (later slice, D5).
+// explicit consumer behavior (DeleteLink/ReplaceLinks).
+//
+// FTS postings ARE pruned here: after a successful tombstone,
+// the same tx calls FTSDelete for RowIDForPath(path). If the FTS
+// index does not exist, the substrate error propagates wrapped
+// and the caller returning it from its Update closure rolls the
+// tombstone back too — fail-closed. Pages written through
+// PutPage always created the index, so this only bites rows
+// seeded outside PutPage. The idempotent miss path (no such
+// page) never touches FTS.
 func DeletePage(tx *gneiss.Tx, namespace, path string) error {
 	const op = "wiki-delete-page"
 	pagesBucket, _, errValidate := namespaceBuckets(namespace)
@@ -705,6 +815,10 @@ func DeletePage(tx *gneiss.Tx, namespace, path string) error {
 	}
 	if errDelete := tx.DeleteRecord([]byte(pagesBucket), existing.Key()); errDelete != nil {
 		return gneiss.WrapE2(op, []byte(pagesBucket), nil, errDelete)
+	}
+	ftsName := FTSIndexName(namespace)
+	if errDeleteFTS := tx.FTSDelete(ftsName, RowIDForPath(path)); errDeleteFTS != nil {
+		return gneiss.WrapE2(op, []byte(pagesBucket), ftsName, errDeleteFTS)
 	}
 	return nil
 }
