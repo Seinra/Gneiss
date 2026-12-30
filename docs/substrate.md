@@ -36,7 +36,7 @@ Core entry points (the primary — never broken apart):
 Replaceable without migrating the truth. Each package below sits on the core
 transaction; none of it moves into the primary.
 
-### Root-package APIs (`e2.go`, `fts.go`, `cas.go`, `seam.go`)
+### Root-package APIs (`e2.go`, `fts.go`, `cas.go`, `seam.go`, `export.go`)
 
 - `e2.go` — context-aware transactions, `SeekPrefix`/`All` iterators,
   `PutAndIndex`, and the `FTSSearchQ` search builder ([`e2.go`](../e2.go)).
@@ -47,6 +47,9 @@ transaction; none of it moves into the primary.
   `e2.go`) ([`cas.go`](../cas.go)).
 - `seam.go` — `registry` / `delivery_queue` / `idempotency` bucket
   protocols, conflicts as `ErrCASConflict` ([`seam.go`](../seam.go)).
+- `export.go` — JSONL dump per record type (`Tx.ExportJSONL`): one
+  line per live record, fail-closed — zero bytes on encode error,
+  non-JSON payloads refuse ([`export.go`](../export.go)).
 
 ### `records/`
 
@@ -108,3 +111,36 @@ The commit journal beside the data file: `ReadCommitted`/`ApplyCommitted`
 replay, explicit `CheckpointWAL` / `CheckpointIfNeeded`, 1 GiB
 untrusted-bytes cap.
 Source: [`internal/wal/wal.go`](../internal/wal/wal.go), [`db.go`](../db.go)
+
+### `edges/`
+
+Generic directed edges: identity is the `(From, To, Type)` triple,
+provenance is opaque data, and `by_from`/`by_to`/`by_type` indexes are
+maintained in-Tx (`Register`, `Put`, `Out`/`In`/`ByType`). Re-putting a
+triple replaces its record in place in the same Tx as its history
+version, canonical seeks fail closed on corrupt payloads, and
+substrate-prefixed namespaces are refused.
+Source: [`edges/`](../edges/) ·
+[API](https://pkg.go.dev/github.com/Seinra/gneiss/v2/edges)
+
+### `codegraph/`
+
+CodeGraph schema: stable-ID nodes with `by_file`/`by_kind` indexes,
+file provenance (path/size/mtime/hash/spans/extractor stamp) with
+`by_path`, and graph edges over `edges/` (`calls`/`imports`/`contains`/
+`tested_by` as data) with `DeleteEdge`/`DeleteNode`. `BlastRadius` is
+unbounded reverse reachability that walks through dangling endpoint IDs.
+Source: [`codegraph/`](../codegraph/) ·
+[API](https://pkg.go.dev/github.com/Seinra/gneiss/v2/codegraph)
+
+### `wiki/`
+
+Wiki domain schema: page records with path identity, inline body and
+computed provenance hash, `by_path`/`by_status`/`by_tag` indexes, and
+tombstone delete. Wikilinks ride `edges/` on a derived links bucket
+with atomic whole-set replace, and positional FTS over page fields
+(composed title+tags+body index, deterministic path rowids, lifecycle
+coupled to page writes) — producer parsing and link derivation stay
+consumer-side.
+Source: [`wiki/`](../wiki/) ·
+[API](https://pkg.go.dev/github.com/Seinra/gneiss/v2/wiki)
