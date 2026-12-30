@@ -41,7 +41,7 @@ func TestWikiReplaceLinksInvalidSetChangesNothing(t *testing.T) {
 	pageAPath := "wiki/verifier-a.md"
 	pageBPath := "wiki/verifier-b.md"
 	pageDPath := "wiki/verifier-d.md"
-	linkToB := wiki.Link{To: pageBPath, Type: "links-to", Provenance: "extracted"}
+	linkToB := wiki.Link{From: pageAPath, To: pageBPath, Type: "links-to", Provenance: "extracted"}
 	wikiPutLink(t, db, namespace, pageAPath, linkToB)
 	require.Equal(t, []wiki.Link{linkToB}, wikiOutLinks(t, db, namespace, pageAPath))
 	require.Equal(t, 1, wikiBucketCount(t, db, wiki.LinksBucketName(namespace)))

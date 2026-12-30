@@ -13,14 +13,23 @@ import (
 // record kinds and across namespaces (the codegraph argument).
 const linksBucketSuffix = "_links"
 
-// Link is one consumer-supplied wiki link: a target path, a link
-// type, and a provenance/confidence stamp, all stored as DATA
-// over the edges primitive. There is no vocabulary enforcement
-// here — Type and Provenance values belong to the consumer (for
-// example "links-to" / "extracted"): a future link type or
-// provenance needs no schema change. An empty Type is refused by
-// the edges layer (edges.ErrEmptyEdgeField); Provenance is opaque
-// and may be "".
+// Link is one wiki link as stored DATA over the edges
+// primitive: a source path (From), a target path, a link type,
+// and a provenance/confidence stamp. There is no vocabulary
+// enforcement here — Type and Provenance values belong to the
+// consumer (for example "links-to" / "extracted"): a future
+// link type or provenance needs no schema change. An empty
+// Type is refused by the edges layer (edges.ErrEmptyEdgeField);
+// Provenance is opaque and may be "".
+//
+// From semantics depend on direction. On values RETURNED by
+// OutLinks/InLinks, From is the stored source page of the edge:
+// OutLinks results carry the queried source, and InLinks
+// results carry each link's own source page, so inbound links
+// from different pages are distinguishable (R3-005). On values
+// PASSED to PutLink/ReplaceLinks, a caller-supplied From is
+// IGNORED — neither stored nor validated: the stored edge's
+// source always comes from the explicit from parameter.
 //
 // The consumer derives the link set it feeds here — caller-
 // declared fm.Links first (order preserved), then body-derived
@@ -28,6 +37,7 @@ const linksBucketSuffix = "_links"
 // L13) — and Gneiss only ever receives those explicit values: it
 // never parses bodies or frontmatter for links (D3).
 type Link struct {
+	From       string
 	To         string
 	Type       string
 	Provenance string
@@ -42,10 +52,12 @@ func LinksBucketName(namespace string) []byte {
 	return []byte(namespace + linksBucketSuffix)
 }
 
-// edgeToLink converts one stored edge to its Link view (the From
-// endpoint is the caller's seek key, not part of the value).
+// edgeToLink converts one stored edge to its Link view,
+// copying From so both directions are self-describing:
+// OutLinks edges carry the queried source as From, and
+// InLinks edges carry their original source page as From.
 func edgeToLink(edge edges.Edge) Link {
-	return Link{To: edge.To, Type: edge.Type, Provenance: edge.Provenance}
+	return Link{From: edge.From, To: edge.To, Type: edge.Type, Provenance: edge.Provenance}
 }
 
 // edgesToLinks converts stored edges to Links, preserving the
@@ -100,7 +112,9 @@ func validateLinkFields(from string, link Link) error {
 // (From, To, Type): putting a new triple mints one record;
 // re-putting an existing triple replaces it in place (provenance
 // becomes the new value verbatim, row count unchanged) — edges
-// replace semantics inherited unchanged.
+// replace semantics inherited unchanged. A caller-supplied
+// link.From is ignored (neither stored nor validated); the
+// explicit from parameter is the stored source.
 //
 // The target is a path string by consumer convention, but its
 // existence is NOT checked: unresolved targets (paths with no
@@ -168,9 +182,12 @@ func DeleteLink(tx *gneiss.Tx, namespace, from, to, linkType string) error {
 // before any write), so a refused replacement changes nothing.
 // Duplicate (To, Type) triples in links replace in place — the
 // last provenance wins, per PutLink semantics; deduping the set
-// is the consumer's derivation, not this package's. If the
-// caller returns the error from its Update closure, the tx rolls
-// back as a whole. Requires a write tx and a prior Register.
+// is the consumer's derivation, not this package's. A
+// caller-supplied Link.From on any replacement link is ignored
+// (neither stored nor validated); every stored edge takes the
+// explicit from parameter as its source. If the caller returns
+// the error from its Update closure, the tx rolls back as a
+// whole. Requires a write tx and a prior Register.
 func ReplaceLinks(tx *gneiss.Tx, namespace, from string, links []Link) error {
 	const op = "wiki-replace-links"
 	_, linksBucket, errValidate := namespaceBuckets(namespace)
@@ -208,7 +225,8 @@ func ReplaceLinks(tx *gneiss.Tx, namespace, from string, links []Link) error {
 
 // OutLinks returns every live link whose From is fromPath, in
 // the canonical edges (From, To, Type, Provenance) order,
-// converted to Links. Unknown source paths (including paths
+// converted to Links; each returned link carries
+// From == fromPath. Unknown source paths (including paths
 // with no Page record) return an empty slice and nil error.
 // Works in a read or write tx; the namespace must be Registered.
 func OutLinks(tx *gneiss.Tx, namespace, from string) ([]Link, error) {
@@ -225,7 +243,9 @@ func OutLinks(tx *gneiss.Tx, namespace, from string) ([]Link, error) {
 }
 
 // InLinks returns every live link whose To is toPath, in
-// canonical edges order, converted to Links. Unknown target
+// canonical edges order, converted to Links. Each returned
+// link carries its source page in Link.From, so inbound links
+// from different source pages are distinguishable. Unknown target
 // paths return an empty slice and nil error — a dangling target
 // with stored links still returns them here: unresolved targets
 // are data. Works in a read or write tx; the namespace must be

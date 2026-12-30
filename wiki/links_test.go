@@ -111,18 +111,18 @@ func TestWikiLinksConsumerShape(t *testing.T) {
 	// Canonical edges order (From, To, Type, Provenance): targets
 	// sort codegraph-schema < edges-primitive < ghost-page.
 	require.Equal(t, []wiki.Link{
-		{To: pageTwoPath, Type: "links-to", Provenance: "extracted"},
-		{To: unstoredTargetPath, Type: "links-to", Provenance: "extracted"},
-		{To: ghostTargetPath, Type: "links-to", Provenance: "ambiguous"},
+		{From: pageOnePath, To: pageTwoPath, Type: "links-to", Provenance: "extracted"},
+		{From: pageOnePath, To: unstoredTargetPath, Type: "links-to", Provenance: "extracted"},
+		{From: pageOnePath, To: ghostTargetPath, Type: "links-to", Provenance: "ambiguous"},
 	}, wikiOutLinks(t, db, namespace, pageOnePath))
 
 	require.Equal(t, []wiki.Link{
-		{To: pageTwoPath, Type: "links-to", Provenance: "extracted"},
+		{From: pageOnePath, To: pageTwoPath, Type: "links-to", Provenance: "extracted"},
 	}, wikiInLinks(t, db, namespace, pageTwoPath))
 
 	// Unresolved target recorded as data.
 	require.Equal(t, []wiki.Link{
-		{To: ghostTargetPath, Type: "links-to", Provenance: "ambiguous"},
+		{From: pageOnePath, To: ghostTargetPath, Type: "links-to", Provenance: "ambiguous"},
 	}, wikiInLinks(t, db, namespace, ghostTargetPath))
 }
 
@@ -147,9 +147,9 @@ func TestWikiReplaceLinksAndNoCascadeOnDelete(t *testing.T) {
 		Body:   "# Links A\n",
 	})
 
-	linkToB := wiki.Link{To: pageBPath, Type: "links-to", Provenance: "extracted"}
-	linkToC := wiki.Link{To: pageCPath, Type: "links-to", Provenance: "extracted"}
-	linkToD := wiki.Link{To: pageDPath, Type: "links-to", Provenance: "extracted"}
+	linkToB := wiki.Link{From: pageAPath, To: pageBPath, Type: "links-to", Provenance: "extracted"}
+	linkToC := wiki.Link{From: pageAPath, To: pageCPath, Type: "links-to", Provenance: "extracted"}
+	linkToD := wiki.Link{From: pageAPath, To: pageDPath, Type: "links-to", Provenance: "extracted"}
 
 	wikiPutLink(t, db, namespace, pageAPath, linkToB)
 	wikiPutLink(t, db, namespace, pageAPath, linkToC)
@@ -190,7 +190,7 @@ func TestWikiLinksValidationRefusals(t *testing.T) {
 
 	fromPath := "wiki/links-source.md"
 	toPath := "wiki/links-target.md"
-	legitLink := wiki.Link{To: toPath, Type: "links-to", Provenance: "extracted"}
+	legitLink := wiki.Link{From: fromPath, To: toPath, Type: "links-to", Provenance: "extracted"}
 	wikiPutLink(t, db, namespace, fromPath, legitLink)
 
 	// Read-tx write refusals.
