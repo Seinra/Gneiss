@@ -894,6 +894,61 @@ func PutNode(tx *gneiss.Tx, namespace string, node Node) (string, error) {
 	return computedID, nil
 }
 
+// DeleteNode removes the live node identified by node from
+// namespace in the SAME tx as its index pruning (DeleteRecord
+// tombstone on the nodes bucket): the deleted node is absent from
+// NodesByFile/NodesByKind seeks afterwards, while node history
+// retains the last live version (delete appends no new version,
+// mirroring DeleteEdge). Deleting a missing node is idempotent
+// nil. Re-putting the same identity afterwards resurrects the
+// same stable ID.
+//
+// Identity is StableID(node) — Kind/File/Name/StartLine only:
+// EndLine, QualPath, and Language are validated exactly like
+// PutNode (parity: a delete identity must be a node PutNode would
+// accept) but play no part in resolving the record, and a
+// non-empty node.ID must equal the computed stable ID or the
+// delete refuses with ErrStableIDMismatch. The record is resolved
+// through the by_file index (findNodeByStableID), so an
+// undeclared namespace fails closed with index.ErrNoSuchIndex.
+//
+// Edges are NOT cascaded: edge records referencing the deleted
+// node stay stored as dangling data (the PutEdge existence
+// doctrine), OutEdges/InEdges still return them, and BlastRadius
+// keeps walking through the dangling ID. Remove edges explicitly
+// with DeleteEdge. Requires a write tx and a prior Register;
+// validation mirrors PutNode and fails with this package's
+// sentinels before anything is read or written.
+func DeleteNode(tx *gneiss.Tx, namespace string, node Node) error {
+	const op = "codegraph-delete-node"
+	nodesBucket, _, _, errValidate := namespaceBuckets(namespace)
+	if errValidate != nil {
+		return gneiss.WrapE2(op, []byte(namespace), nil, errValidate)
+	}
+	if !tx.Writable() {
+		return gneiss.WrapE2(op, []byte(nodesBucket), nil, ErrTxNotWritable)
+	}
+	if errValidate := validateNodeFields(node); errValidate != nil {
+		return gneiss.WrapE2(op, []byte(nodesBucket), nil, errValidate)
+	}
+	computedID := StableID(node)
+	if node.ID != "" && node.ID != computedID {
+		return gneiss.WrapE2(op, []byte(nodesBucket), nil,
+			fmt.Errorf("%w: supplied %q, computed %q", ErrStableIDMismatch, node.ID, computedID))
+	}
+	existing, found, errFind := findNodeByStableID(tx, nodesBucket, node.File, computedID)
+	if errFind != nil {
+		return gneiss.WrapE2(op, []byte(nodesBucket), nil, errFind)
+	}
+	if !found {
+		return nil // idempotent: no such node, nothing to tombstone
+	}
+	if errDelete := tx.DeleteRecord([]byte(nodesBucket), existing.Key()); errDelete != nil {
+		return gneiss.WrapE2(op, []byte(nodesBucket), nil, errDelete)
+	}
+	return nil
+}
+
 // PutFileProvenance stores fileProvenance in namespace in the
 // SAME tx as its index row and its history version. Identity is
 // the path: putting a new path mints one record; re-putting an
