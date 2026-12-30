@@ -1,0 +1,127 @@
+{
+  "producer": {
+    "repo": "Seinra/crystallize",
+    "commit": "10ef607d9d9386b54ea249831c5fd5e92eb2db32",
+    "branch": "feat/tool-naming-overhaul"
+  },
+  "pages": [
+    {
+      "path": "wiki/graph-substrate-notes.md",
+      "container_id": "f76a8eb0e85c31fb861cc1091c33a56609a373ab566c51c955867148b7e2f89a",
+      "size": 238,
+      "frontmatter": {
+        "title": "Graph Substrate Notes",
+        "type": "article",
+        "tags": [
+          "substrate",
+          "gneiss"
+        ],
+        "links": [
+          "[[codegraph-schema]]",
+          "wiki/edges-primitive"
+        ],
+        "created_ms": 1767607200000,
+        "updated_ms": 1798626799957,
+        "status": "draft",
+        "origin": "manual",
+        "pending_id": "",
+        "pending_at_ms": 0,
+        "audited_ms": 0,
+        "audit_verdict": "",
+        "source": "conversation",
+        "source_paths": null,
+        "sources": [],
+        "citation_url": ""
+      },
+      "body": "# Graph Substrate Notes\n\nDraft notes on the graph substrate: edges as data,\nJSONL dumps, and the CodeGraph schema.\n\nSee [[CodeGraph Schema]] and the edges page.\n\n- records carry the payload\n- indexes stay in-Tx\n- history retains versions\n"
+    },
+    {
+      "path": "wiki/codegraph-schema.md",
+      "container_id": "f361abeb9ad8bdbe1a83fc29d1e5e587fe4ffecd709828d6d55e5bdd2c311bf4",
+      "size": 216,
+      "frontmatter": {
+        "title": "CodeGraph Schema",
+        "type": "reference",
+        "tags": [
+          "codegraph",
+          "substrate"
+        ],
+        "links": [
+          "[[graph-substrate-notes]]"
+        ],
+        "created_ms": 1767778200000,
+        "updated_ms": 1798626799977,
+        "status": "published",
+        "origin": "generated",
+        "pending_id": "",
+        "pending_at_ms": 0,
+        "audited_ms": 0,
+        "audit_verdict": "",
+        "source": "",
+        "source_paths": null,
+        "sources": [
+          "crystallize://codegraph-schema"
+        ],
+        "citation_url": ""
+      },
+      "body": "# CodeGraph Schema\n\nNodes carry stable IDs derived from file, kind, name,\nand start line. 日本語のタイトルもそのまま保持されます。\n\n- by_file and by_kind indexes\n- blast radius walks stored edges\n"
+    },
+    {
+      "path": "wiki/edges-primitive.md",
+      "container_id": "a276c8134588083a11530483615be3e1d787b476ab2bbd63692c38920646fb2c",
+      "size": 94,
+      "frontmatter": {
+        "title": "Edges Primitive",
+        "type": "guide",
+        "tags": [
+          "edges"
+        ],
+        "links": [],
+        "created_ms": 1767859200000,
+        "updated_ms": 1798626799999,
+        "status": "published",
+        "origin": "locked",
+        "pending_id": "",
+        "pending_at_ms": 0,
+        "audited_ms": 1767960000000,
+        "audit_verdict": "confirmed",
+        "source": "",
+        "source_paths": [
+          "edges/edges.go"
+        ],
+        "sources": [],
+        "citation_url": "https://github.com/Seinra/Gneiss"
+      },
+      "body": "# Edges Primitive\n\nIdentity is the (From, To, Type) triple.\nProvenance is opaque domain data.\n"
+    },
+    {
+      "path": "wiki/codebase/httpx-retry/index.md",
+      "container_id": "2c4f7977b46b191860d823eb2ec4b76197036ced6b22820fd834390871066ff3",
+      "size": 62,
+      "frontmatter": {
+        "title": "Httpx Retry Cluster",
+        "type": "codebase",
+        "tags": [
+          "codebase",
+          "http"
+        ],
+        "links": [
+          "wiki/codegraph-schema"
+        ],
+        "created_ms": 1768053600000,
+        "updated_ms": 1798626800022,
+        "status": "archived",
+        "origin": "generated",
+        "pending_id": "",
+        "pending_at_ms": 0,
+        "audited_ms": 0,
+        "audit_verdict": "",
+        "source": "",
+        "source_paths": null,
+        "sources": [],
+        "citation_url": ""
+      },
+      "body": "# Httpx Retry Cluster\n\nRetry policy notes kept for reference.\n"
+    }
+  ]
+}
