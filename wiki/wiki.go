@@ -460,9 +460,6 @@ func payloadStringListField(fields map[string]any, fieldName string) ([]string, 
 	}
 	rawList, isList := rawValue.([]any)
 	if !isList {
-		if typedList, isTypedList := rawValue.([]string); isTypedList {
-			return append([]string{}, typedList...), nil
-		}
 		return nil, fmt.Errorf("field %q is not a list", fieldName)
 	}
 	values := make([]string, 0, len(rawList))
