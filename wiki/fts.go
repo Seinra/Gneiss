@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	gneiss "github.com/Seinra/gneiss/v2"
+	"github.com/Seinra/gneiss/v2/index"
 )
 
 // ftsBucketSuffix separates the FTS index a namespace owns from
@@ -129,9 +130,11 @@ func ftsIndexableText(composed string) string {
 // missing one before the first put.
 //
 // Validation mirrors PutPage: namespace shape fails with this
-// package's sentinels before anything is read or written, and a
+// package's sentinels before anything is read or written, a
 // read tx fails with ErrTxNotWritable (checked BEFORE
-// delegating). Existing index state is never cleared here —
+// delegating), and an unregistered namespace fails with
+// index.ErrNoSuchIndex before any substrate FTS call. Existing
+// index state is never cleared here —
 // reindexing (substrate ReindexFTSClear + re-put) stays an
 // explicit consumer operation.
 func EnsureFTSIndex(tx *gneiss.Tx, namespace string) error {
@@ -142,6 +145,9 @@ func EnsureFTSIndex(tx *gneiss.Tx, namespace string) error {
 	}
 	if !tx.Writable() {
 		return gneiss.WrapE2(op, []byte(pagesBucket), nil, ErrTxNotWritable)
+	}
+	if _, declared := index.Lookup(pagesBucket, IndexByPath); !declared {
+		return gneiss.WrapE2(op, []byte(pagesBucket), []byte(IndexByPath), index.ErrNoSuchIndex)
 	}
 	ftsName := FTSIndexName(namespace)
 	if errCreate := tx.CreateFTSIndex(ftsName); errCreate != nil {
@@ -226,6 +232,9 @@ func Search(tx *gneiss.Tx, namespace, query string) ([]SearchHit, error) {
 	if errValidate != nil {
 		return nil, gneiss.WrapE2(op, []byte(namespace), nil, errValidate)
 	}
+	if _, declared := index.Lookup(pagesBucket, IndexByPath); !declared {
+		return nil, gneiss.WrapE2(op, []byte(pagesBucket), []byte(IndexByPath), index.ErrNoSuchIndex)
+	}
 	ftsName := FTSIndexName(namespace)
 	results, errSearch := tx.FTSSearch(ftsName, query)
 	if errSearch != nil {
@@ -248,6 +257,9 @@ func SearchPhrase(tx *gneiss.Tx, namespace, phrase string) ([]SearchHit, error) 
 	pagesBucket, _, errValidate := namespaceBuckets(namespace)
 	if errValidate != nil {
 		return nil, gneiss.WrapE2(op, []byte(namespace), nil, errValidate)
+	}
+	if _, declared := index.Lookup(pagesBucket, IndexByPath); !declared {
+		return nil, gneiss.WrapE2(op, []byte(pagesBucket), []byte(IndexByPath), index.ErrNoSuchIndex)
 	}
 	ftsName := FTSIndexName(namespace)
 	results, errSearch := tx.FTSSearchPhrase(ftsName, phrase)
@@ -273,6 +285,9 @@ func SearchQ(tx *gneiss.Tx, namespace string, query gneiss.FTSQuery) ([]SearchHi
 	pagesBucket, _, errValidate := namespaceBuckets(namespace)
 	if errValidate != nil {
 		return nil, gneiss.WrapE2(op, []byte(namespace), nil, errValidate)
+	}
+	if _, declared := index.Lookup(pagesBucket, IndexByPath); !declared {
+		return nil, gneiss.WrapE2(op, []byte(pagesBucket), []byte(IndexByPath), index.ErrNoSuchIndex)
 	}
 	ftsName := FTSIndexName(namespace)
 	results, errSearch := tx.FTSSearchQ(ftsName, query)

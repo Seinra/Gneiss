@@ -70,9 +70,13 @@
 // _history_/_manifest_ would alias a history or manifest bucket
 // of another namespace, so namespaceBuckets refuses it
 // fail-closed — applied to BOTH derived names (typed error in
-// operations, panic in Register). The literal "<ns>_pages",
-// "<ns>_links", and "<ns>_fts" names are reserved by this
-// derivation.
+// operations, panic in Register). The longest substrate FTS
+// bucket derived from the namespace ("_fts_<ns>_fts_terms",
+// ns+15 bytes — see namespaceBuckets) is fenced the same way:
+// a namespace over MaxKeySize-15 refuses uniformly in Register
+// and every operation instead of failing late inside the
+// substrate FTS calls. The literal "<ns>_pages", "<ns>_links",
+// and "<ns>_fts" names are reserved by this derivation.
 // Index definitions are process memory and must be re-declared after
 // every restart (index.Define precedent): Register per process,
 // before any Put or seek.
@@ -266,7 +270,9 @@ func PagesBucketName(namespace string) []byte {
 // derived bucket name must fit the engine key limit, and no
 // derived bucket may start with _history_/_manifest_ (the
 // history/manifest collision class) — applied to BOTH derived
-// names. Validation runs before any read or write.
+// names. The longest substrate FTS bucket name for the
+// namespace is fenced too (see below). Validation runs before
+// any read or write.
 func namespaceBuckets(namespace string) (pagesBucket, linksBucket string, errValidate error) {
 	switch {
 	case namespace == "":
@@ -276,7 +282,12 @@ func namespaceBuckets(namespace string) (pagesBucket, linksBucket string, errVal
 	}
 	pagesBucket = string(PagesBucketName(namespace))
 	linksBucket = string(LinksBucketName(namespace))
-	if len(pagesBucket) > gneiss.MaxKeySize || len(linksBucket) > gneiss.MaxKeySize {
+	// Longest substrate FTS bucket for this namespace, mirroring
+	// the root ftsBucketNames derivation ("_fts_" + index name +
+	// "_terms", the longest of the _terms/_docs/_cfg/_pos
+	// buckets) applied to FTSIndexName(namespace): ns+15 bytes.
+	longestFTSBucket := "_fts_" + string(FTSIndexName(namespace)) + "_terms"
+	if len(pagesBucket) > gneiss.MaxKeySize || len(linksBucket) > gneiss.MaxKeySize || len(longestFTSBucket) > gneiss.MaxKeySize {
 		return "", "", fmt.Errorf("%w: namespace bucket names exceed %d bytes", ErrFieldTooLarge, gneiss.MaxKeySize)
 	}
 	for _, derivedBucket := range []string{pagesBucket, linksBucket} {
