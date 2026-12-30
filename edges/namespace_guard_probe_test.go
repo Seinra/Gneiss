@@ -67,6 +67,10 @@ func TestEdgesGuardAllEntryPoints(t *testing.T) {
 			require.ErrorIs(t, e3, edges.ErrReservedNamespace, "ByType %q", ns)
 			_, e4 := edges.Out(tx, ns, "")
 			require.ErrorIs(t, e4, edges.ErrReservedNamespace, "Out empty-value %q", ns)
+			_, e5 := edges.In(tx, ns, "")
+			require.ErrorIs(t, e5, edges.ErrReservedNamespace, "In empty-value %q", ns)
+			_, e6 := edges.ByType(tx, ns, "")
+			require.ErrorIs(t, e6, edges.ErrReservedNamespace, "ByType empty-value %q", ns)
 			return nil
 		}))
 		require.Equal(t, histBefore, edgesBucketFingerprint(t, db, histBucket), "history bucket touched by %q", ns)
@@ -74,7 +78,7 @@ func TestEdgesGuardAllEntryPoints(t *testing.T) {
 	}
 	require.Equal(t, []edges.Edge{live}, edgesOut(t, db, legit, "a"))
 
-	for _, ns := range []string{"probe_my_history_ns", "probe_x_manifest_y", "_history", "_HISTORY_probeupper"} {
+	for _, ns := range []string{"probe_my_history_ns", "probe_x_manifest_y", "_history", "_manifest", "_HISTORY_probeupper"} {
 		edgesRegister(t, ns)
 		e := edges.Edge{From: "n", To: "m", Type: "calls", Provenance: "p"}
 		edgesPut(t, db, ns, e)

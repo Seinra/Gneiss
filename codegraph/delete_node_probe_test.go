@@ -42,6 +42,7 @@ func TestDeleteNodeExtendedValidation(t *testing.T) {
 	}{
 		{"end before start", codegraph.Node{Kind: "function", Name: "Keep", File: "a.go", StartLine: 12, EndLine: 1}, codegraph.ErrInvalidLineRange},
 		{"negative end", codegraph.Node{Kind: "function", Name: "Keep", File: "a.go", StartLine: 12, EndLine: -5}, codegraph.ErrInvalidLineRange},
+		{"oversize kind", codegraph.Node{Kind: strings.Repeat("k", gneiss.MaxKeySize+1), Name: "Keep", File: "a.go", StartLine: 12, EndLine: 20}, codegraph.ErrFieldTooLarge},
 		{"oversize qualpath", codegraph.Node{Kind: "function", Name: "Keep", QualPath: strings.Repeat("q", gneiss.MaxKeySize+1), File: "a.go", StartLine: 12, EndLine: 20}, codegraph.ErrFieldTooLarge},
 		{"oversize language", codegraph.Node{Kind: "function", Name: "Keep", File: "a.go", StartLine: 12, EndLine: 20, Language: strings.Repeat("l", gneiss.MaxKeySize+1)}, codegraph.ErrFieldTooLarge},
 		{"oversize file", codegraph.Node{Kind: "function", Name: "Keep", File: strings.Repeat("f", gneiss.MaxKeySize+1), StartLine: 12, EndLine: 20}, codegraph.ErrFieldTooLarge},
