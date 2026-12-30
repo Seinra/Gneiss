@@ -8,10 +8,12 @@
 // link scanning, BM25 ranking) stays in the consumer (Crystallize).
 // This package contains no parsing of consumer formats and no link
 // extraction: Links are payload data preserved verbatim (D3), and
-// graph edges over them are a later slice written explicitly by the
-// consumer through the edges primitive. Path shape beyond
-// non-empty/size is likewise consumer territory — producer slug
-// rules stay in Crystallize.
+// graph edges over them are written explicitly by the consumer
+// through the edges primitive on the derived <ns>_links bucket
+// (T2; PutLink/DeleteLink/ReplaceLinks/OutLinks/InLinks).
+// Gneiss only ever receives explicit link values — it never
+// parses them. Path shape beyond non-empty/size is likewise
+// consumer territory — producer slug rules stay in Crystallize.
 //
 // Identity is the logical Path (wiki/<slug>.md), the producer's
 // dedup key: re-putting a path replaces that record in place (D1).
@@ -21,16 +23,36 @@
 // string with no closed enum (D4, the codegraph precedent): archive
 // is a replace with a new status. DeletePage tombstones the live
 // record (substrate prunes its index rows) with NO history append
-// and NO cascade — history retains the last live version, and
-// links/FTS are later slices.
+// and NO cascade — history retains the last live version, link
+// edges are never cascaded (T2), and FTS is a later slice.
 //
-// Storage layout: each namespace owns one record bucket derived
-// from the namespace (PagesBucketName: <ns>_pages), mirroring the
-// codegraph bucket-derivation argument. A namespace whose derived
-// bucket starts with _history_/_manifest_ would alias a history or
-// manifest bucket of another namespace, so namespaceBucket refuses
-// it fail-closed (typed error in operations, panic in Register). The
-// literal "<ns>_pages" name is reserved by this derivation.
+// Links (T2, D3 as refined by the U4.5 contract, acta Log L13):
+// the consumer derives ONE link set per page — caller-declared
+// fm.Links first (order preserved), then body-derived targets
+// not already present (union, caller-first) — and feeds it here
+// as explicit Link values. That derivation is consumer behavior:
+// Gneiss never parses bodies or frontmatter for links.
+// ReplaceLinks is the atomic apply for a recomputed set: it
+// deletes every existing out-link of the source page and puts
+// the new set, in the same tx. PutPage/DeletePage never touch
+// links — no cascade in either direction: deleting a page
+// leaves its link edges stored, and putting a page neither
+// creates nor removes links. Unresolved targets are ordinary
+// dangling-endpoint strings; endpoint existence is never
+// checked (the edges doctrine).
+//
+// Storage layout: each namespace owns two record buckets derived
+// from the namespace (PagesBucketName: <ns>_pages, and
+// LinksBucketName: <ns>_links, the codegraph multi-bucket
+// precedent), mirroring the codegraph bucket-derivation argument.
+// The suffixes are pairwise-distinct fixed strings, so the
+// derivation is injective across bucket kinds and namespaces. A
+// namespace whose derived bucket starts with
+// _history_/_manifest_ would alias a history or manifest bucket
+// of another namespace, so namespaceBuckets refuses it
+// fail-closed — applied to BOTH derived names (typed error in
+// operations, panic in Register). The literal "<ns>_pages" and
+// "<ns>_links" names are reserved by this derivation.
 // Index definitions are process memory and must be re-declared after
 // every restart (index.Define precedent): Register per process,
 // before any Put or seek.
@@ -56,6 +78,9 @@
 // the engine key limit, and a caller-supplied BodySHA256 that
 // disagrees with the computed hash all refuse with typed errors.
 // Body itself is uncapped (it rides as payload bytes, not a key).
+// Link writes share the same fail-closed shape (namespace
+// derivation, writable tx checked before delegating), with
+// from/to/type field validation delegated to the edges layer.
 //
 // No engine or disk-format changes, no new dependencies: storage
 // rows are ordinary record envelopes in an ordinary bucket plus the
@@ -73,6 +98,7 @@ import (
 	"time"
 
 	gneiss "github.com/Seinra/gneiss/v2"
+	"github.com/Seinra/gneiss/v2/edges"
 	"github.com/Seinra/gneiss/v2/history"
 	"github.com/Seinra/gneiss/v2/index"
 	"github.com/Seinra/gneiss/v2/records"
@@ -95,7 +121,7 @@ const pagesBucketSuffix = "_pages"
 // Derived-bucket prefixes owned by the history substrate
 // (history.HistoryBucketName / ManifestBucketName). A namespace
 // deriving a bucket with either prefix would alias a history or
-// manifest bucket, so namespaceBucket refuses it fail-closed.
+// manifest bucket, so namespaceBuckets refuses it fail-closed.
 const (
 	historyBucketPrefix  = "_history_"
 	manifestBucketPrefix = "_manifest_"
@@ -198,52 +224,58 @@ func PagesBucketName(namespace string) []byte {
 	return []byte(namespace + pagesBucketSuffix)
 }
 
-// namespaceBucket validates the namespace shape and derives the
-// pages bucket name. The reserved check mirrors codegraph: the
-// namespace itself may not name substrate-owned buckets, the
-// derived bucket name must fit the engine key limit, and the
-// derived bucket may not start with _history_/_manifest_ (the
-// history/manifest collision class). Validation runs before any
-// read or write.
-func namespaceBucket(namespace string) (string, error) {
+// namespaceBuckets validates the namespace shape and derives
+// both bucket names. The reserved check mirrors codegraph: the
+// namespace itself may not name substrate-owned buckets, every
+// derived bucket name must fit the engine key limit, and no
+// derived bucket may start with _history_/_manifest_ (the
+// history/manifest collision class) — applied to BOTH derived
+// names. Validation runs before any read or write.
+func namespaceBuckets(namespace string) (pagesBucket, linksBucket string, errValidate error) {
 	switch {
 	case namespace == "":
-		return "", ErrEmptyNamespace
+		return "", "", ErrEmptyNamespace
 	case namespace == index.RootBucket || namespace == records.SchemaBucketName:
-		return "", fmt.Errorf("%w: %s", ErrReservedNamespace, namespace)
+		return "", "", fmt.Errorf("%w: %s", ErrReservedNamespace, namespace)
 	}
-	pagesBucket := string(PagesBucketName(namespace))
-	if len(pagesBucket) > gneiss.MaxKeySize {
-		return "", fmt.Errorf("%w: namespace bucket name exceeds %d bytes", ErrFieldTooLarge, gneiss.MaxKeySize)
+	pagesBucket = string(PagesBucketName(namespace))
+	linksBucket = string(LinksBucketName(namespace))
+	if len(pagesBucket) > gneiss.MaxKeySize || len(linksBucket) > gneiss.MaxKeySize {
+		return "", "", fmt.Errorf("%w: namespace bucket names exceed %d bytes", ErrFieldTooLarge, gneiss.MaxKeySize)
 	}
-	if strings.HasPrefix(pagesBucket, historyBucketPrefix) || strings.HasPrefix(pagesBucket, manifestBucketPrefix) {
-		return "", fmt.Errorf("%w: %s derives reserved bucket %s", ErrReservedNamespace, namespace, pagesBucket)
+	for _, derivedBucket := range []string{pagesBucket, linksBucket} {
+		if strings.HasPrefix(derivedBucket, historyBucketPrefix) || strings.HasPrefix(derivedBucket, manifestBucketPrefix) {
+			return "", "", fmt.Errorf("%w: %s derives reserved bucket %s", ErrReservedNamespace, namespace, derivedBucket)
+		}
 	}
-	return pagesBucket, nil
+	return pagesBucket, linksBucket, nil
 }
 
 // Register declares the by_path/by_status/by_tag indexes on the
-// pages bucket for namespace. Re-declaration replaces (the normal
+// pages bucket and, via edges.Register, the edges indexes on the
+// links bucket for namespace. Re-declaration replaces (the normal
 // restart path: definitions are process memory). It panics on
 // programmer error — empty, reserved, or oversized namespace —
 // mirroring codegraph.Register.
 func Register(namespace string) {
-	pagesBucket, errValidate := namespaceBucket(namespace)
+	pagesBucket, linksBucket, errValidate := namespaceBuckets(namespace)
 	if errValidate != nil {
 		panic(fmt.Sprintf("wiki: Register: %v", errValidate))
 	}
 	index.Define(index.Definition{Name: IndexByPath, Bucket: pagesBucket, Unique: false, Extract: pageIndexExtractor(fieldPath)})
 	index.Define(index.Definition{Name: IndexByStatus, Bucket: pagesBucket, Unique: false, Extract: pageIndexExtractor(fieldStatus)})
 	index.Define(index.Definition{Name: IndexByTag, Bucket: pagesBucket, Unique: false, Extract: pageIndexExtractor(fieldTags)})
+	edges.Register(linksBucket)
 }
 
 // Unregister drops every index declaration for namespace, if
-// present.
+// present, including the edges indexes on the links bucket.
 func Unregister(namespace string) {
 	pagesBucket := string(PagesBucketName(namespace))
 	index.Undefine(pagesBucket, IndexByPath)
 	index.Undefine(pagesBucket, IndexByStatus)
 	index.Undefine(pagesBucket, IndexByTag)
+	edges.Unregister(string(LinksBucketName(namespace)))
 }
 
 // pageIndexExtractor indexes one page payload field. Extractors
@@ -591,7 +623,7 @@ func findPageByPath(tx *gneiss.Tx, pagesBucket, path string) (records.Record, bo
 // tx and a prior Register.
 func PutPage(tx *gneiss.Tx, namespace string, page Page) (string, error) {
 	const op = "wiki-put-page"
-	pagesBucket, errValidate := namespaceBucket(namespace)
+	pagesBucket, _, errValidate := namespaceBuckets(namespace)
 	if errValidate != nil {
 		return "", gneiss.WrapE2(op, []byte(namespace), nil, errValidate)
 	}
@@ -647,12 +679,14 @@ func PutPage(tx *gneiss.Tx, namespace string, page Page) (string, error) {
 // before anything is read or written, and undeclared namespaces
 // fail closed with index.ErrNoSuchIndex via the by_path seek.
 //
-// Links are NOT cascaded and no FTS posting is touched: derived
-// link edges and search postings are later slices (D3/D5), and
-// removing them stays consumer behavior.
+// Links are NOT cascaded: PutPage/DeletePage never touch the
+// links bucket. Link edges stay stored as dangling-endpoint
+// data when a page is deleted (T2, D3); removing them is
+// explicit consumer behavior (DeleteLink/ReplaceLinks). No FTS
+// posting is touched either (later slice, D5).
 func DeletePage(tx *gneiss.Tx, namespace, path string) error {
 	const op = "wiki-delete-page"
-	pagesBucket, errValidate := namespaceBucket(namespace)
+	pagesBucket, _, errValidate := namespaceBuckets(namespace)
 	if errValidate != nil {
 		return gneiss.WrapE2(op, []byte(namespace), nil, errValidate)
 	}
@@ -692,7 +726,7 @@ func sortPages(pages []Page) {
 // before the empty/oversize fast path.
 func seekPages(tx *gneiss.Tx, namespace, indexName, value string) ([]Page, error) {
 	const op = "wiki-seek-pages"
-	pagesBucket, errValidate := namespaceBucket(namespace)
+	pagesBucket, _, errValidate := namespaceBuckets(namespace)
 	if errValidate != nil {
 		return nil, gneiss.WrapE2(op, []byte(namespace), nil, errValidate)
 	}
@@ -748,7 +782,7 @@ func PagesByTag(tx *gneiss.Tx, namespace, tag string) ([]Page, error) {
 // Corrupt stored payloads fail closed with ErrCorruptPage.
 func GetPage(tx *gneiss.Tx, namespace, path string) (Page, bool, error) {
 	const op = "wiki-get-page"
-	pagesBucket, errValidate := namespaceBucket(namespace)
+	pagesBucket, _, errValidate := namespaceBuckets(namespace)
 	if errValidate != nil {
 		return Page{}, false, gneiss.WrapE2(op, []byte(namespace), nil, errValidate)
 	}
