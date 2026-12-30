@@ -46,7 +46,8 @@ The owner declares one scope line per MINOR before its first tag. Open:
   consumer-fed link values), and positional FTS over page fields
   (composed index, deterministic path rowids, lifecycle coupled
   to page writes). Anything outside that list opens `2.6`.
-  Owner-declared 2026-12-30.
+  Owner-declared 2026-12-30; tagged `v2.5.0` (GitHub release
+  with windows/amd64 binary + `SHA256SUMS.txt`).
 
 ## Single source of truth
 
@@ -97,21 +98,21 @@ as follow-up, never snuck into this change.
 
 ## Standing record (living checklist)
 
-Current release = **v2.4.0** (graph substrate line; tagged 2026-12-30,
+Current release = **v2.5.0** (wiki domain schema line; tagged 2026-12-30,
 GitHub release published).
 
-- [x] Owner declares the `2.4` scope line proposed above.
+- [x] Owner declares the `2.5` scope line proposed above.
   Owner-declared 2026-12-30.
 - [x] Release commit: `version.go` bump +
-  `CHANGELOG/CHANGELOG-2.4.0.md` (merged via PR #106, merge commit
-  `68034e8`).
+  `CHANGELOG/CHANGELOG-2.5.0.md` (merged via PR #109, merge commit
+  `4abce3b`).
 - [x] `main` equals the reviewed SHA (no extra commits in between).
-- [x] Tag `v2.4.0` on that SHA + push the tag.
+- [x] Tag `v2.5.0` on that SHA + push the tag.
 - [x] GitHub release: binaries + `SHA256SUMS.txt`, hashes read back
   (asset digests verified against the locally built binary).
 - [x] Announce the URL+sha
-  (https://github.com/Seinra/Gneiss/releases/tag/v2.4.0;
-  `gneiss.exe` sha256:47035b08df42198a81e2a3b05803fd8fd3f305cb2fcf2a48431a829c36581fac).
+  (https://github.com/Seinra/Gneiss/releases/tag/v2.5.0;
+  `gneiss.exe` sha256:5ec9bc72dd04301086c207f4863193e0f12e4797901a43598fcb006c3814d084).
 
-Previous release: v2.3.0 (substrate line, 2026-12-17) — see
-`CHANGELOG/CHANGELOG-2.3.0.md`.
+Previous release: v2.4.0 (graph substrate line, 2026-12-30) — see
+`CHANGELOG/CHANGELOG-2.4.0.md`.
