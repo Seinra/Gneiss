@@ -171,7 +171,7 @@ func TestOntoNodeKeyAndEdgeProjection(t *testing.T) {
 
 	require.Equal(t, "4\x00wiki\x00wiki://alpha",
 		onto.NodeKey(onto.Node{Universe: "wiki", ID: "wiki://alpha"}),
-		"NodeKey is Universe + NUL + ID")
+		"NodeKey is Itoa(len(Universe)) + NUL + Universe + NUL + ID")
 	require.NotEqual(t,
 		onto.NodeKey(onto.Node{Universe: "wiki", ID: "same-id"}),
 		onto.NodeKey(onto.Node{Universe: "codebase", ID: "same-id"}),
