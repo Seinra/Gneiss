@@ -58,7 +58,8 @@ The owner declares one scope line per MINOR before its first tag. Open:
   atomic whole-container replacement with store-level
   tombstones (`ReplaceContainerQuads`, `GetQuadHistorical`).
   Anything outside that list opens `2.7`.
-  Owner-declared 2026-12-31.
+  Owner-declared 2026-12-31; tagged `v2.6.0` (GitHub release
+  with windows/amd64 binary + `SHA256SUMS.txt`).
 
 ## Single source of truth
 
@@ -109,21 +110,21 @@ as follow-up, never snuck into this change.
 
 ## Standing record (living checklist)
 
-Current release = **v2.5.0** (wiki domain schema line; tagged 2026-12-30,
+Current release = **v2.6.0** (onto domain schema line; tagged 2026-12-31,
 GitHub release published).
 
-- [x] Owner declares the `2.5` scope line proposed above.
-  Owner-declared 2026-12-30.
+- [x] Owner declares the `2.6` scope line proposed above.
+  Owner-declared 2026-12-31.
 - [x] Release commit: `version.go` bump +
-  `CHANGELOG/CHANGELOG-2.5.0.md` (merged via PR #109, merge commit
-  `4abce3b`).
+  `CHANGELOG/CHANGELOG-2.6.0.md` (merged via PR #112, merge commit
+  `20a3761`).
 - [x] `main` equals the reviewed SHA (no extra commits in between).
-- [x] Tag `v2.5.0` on that SHA + push the tag.
+- [x] Tag `v2.6.0` on that SHA + push the tag.
 - [x] GitHub release: binaries + `SHA256SUMS.txt`, hashes read back
   (asset digests verified against the locally built binary).
 - [x] Announce the URL+sha
-  (https://github.com/Seinra/Gneiss/releases/tag/v2.5.0;
-  `gneiss.exe` sha256:5ec9bc72dd04301086c207f4863193e0f12e4797901a43598fcb006c3814d084).
+  (https://github.com/Seinra/Gneiss/releases/tag/v2.6.0;
+  `gneiss.exe` sha256:466a7415eb0616d17aaabc65556c20ac4eda04f6df114bfa43fd3a4904ed0155).
 
-Previous release: v2.4.0 (graph substrate line, 2026-12-30) — see
-`CHANGELOG/CHANGELOG-2.4.0.md`.
+Previous release: v2.5.0 (wiki domain schema line, 2026-12-30) — see
+`CHANGELOG/CHANGELOG-2.5.0.md`.
