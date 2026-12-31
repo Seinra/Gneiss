@@ -10,3 +10,7 @@ loop-config.yaml
 odd/**
 # Logs locales: regenerables; patrón sin slash matchea basenames a cualquier profundidad.
 *.log
+# Evidencia de spikes versionada local (bench comparativo Conduit + spike Crystallize):
+# los spikes no se pushean a git; el store Conduit es su versionado.
+benchdata/conduit-spike/**
+benchdata/crystallize-spike/**
