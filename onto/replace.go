@@ -139,13 +139,26 @@ func encodeTombstone(tombstone tombstoneRecord) ([]byte, error) {
 	})
 }
 
-// decodeTombstone inverts encodeTombstone fail-closed:
-// mistyped, missing, or key-disagreeing fields fail with
+// decodeTombstone inverts encodeTombstone fail-closed (the
+// decodeQuadPayload discipline): unknown envelope keys are
+// rejected explicitly, and mistyped, missing, empty-after-
+// type-check, or key-disagreeing fields fail with
 // ErrCorruptTombstone.
 func decodeTombstone(quadID string, raw []byte) (tombstoneRecord, error) {
 	fields, errDecode := records.DecodePayload(raw)
 	if errDecode != nil {
 		return tombstoneRecord{}, fmt.Errorf("%w: %v", ErrCorruptTombstone, errDecode)
+	}
+	knownFields := map[string]bool{
+		fieldID:           true,
+		fieldSupersededBy: true,
+		fieldRetiredAt:    true,
+		fieldRecordID:     true,
+	}
+	for fieldName := range fields {
+		if !knownFields[fieldName] {
+			return tombstoneRecord{}, fmt.Errorf("%w: unknown field %q", ErrCorruptTombstone, fieldName)
+		}
 	}
 	idValue, idPresent := fields[fieldID]
 	if !idPresent {
@@ -163,8 +176,8 @@ func decodeTombstone(quadID string, raw []byte) (tombstoneRecord, error) {
 		return tombstoneRecord{}, fmt.Errorf("%w: missing %s", ErrCorruptTombstone, fieldSupersededBy)
 	}
 	supersededBy, isString := supersededValue.(string)
-	if !isString {
-		return tombstoneRecord{}, fmt.Errorf("%w: field %q is not a string", ErrCorruptTombstone, fieldSupersededBy)
+	if !isString || supersededBy == "" {
+		return tombstoneRecord{}, fmt.Errorf("%w: field %q is not a non-empty string", ErrCorruptTombstone, fieldSupersededBy)
 	}
 	retiredValue, retiredPresent := fields[fieldRetiredAt]
 	if !retiredPresent {
@@ -503,8 +516,9 @@ func ReplaceContainerQuads(tx *gneiss.Tx, namespace, oldContainerID, newContaine
 // id can never have been stored, after declaration is verified.
 // Works in a read or write tx; the namespace must be
 // Registered. A tombstone whose retained history version is
-// missing or belongs to another quad fails closed with
-// ErrCorruptTombstone; corrupt stored payloads fail closed
+// missing, corrupt, or belongs to another quad fails closed
+// with ErrCorruptTombstone (a corrupt retained payload also
+// wraps ErrCorruptQuad); corrupt live payloads fail closed
 // with ErrCorruptQuad.
 //
 // Limitation (accepted): a HistoricalQuad carries a SINGLE
@@ -540,7 +554,12 @@ func GetQuadHistorical(tx *gneiss.Tx, namespace, id string) (HistoricalQuad, boo
 		}
 		stored, errDecode := decodeQuadPayload(retained.Data)
 		if errDecode != nil {
-			return HistoricalQuad{}, false, gneiss.WrapE2(op, []byte(bucket), []byte(id), errDecode)
+			// A retained payload that does not decode in the
+			// tombstone path is corrupt tombstone resolution:
+			// wrap ErrCorruptTombstone while preserving the
+			// ErrCorruptQuad chain from the payload decode.
+			return HistoricalQuad{}, false, gneiss.WrapE2(op, []byte(bucket), []byte(id),
+				fmt.Errorf("%w: retained payload: %w", ErrCorruptTombstone, errDecode))
 		}
 		if stored.ID != id {
 			return HistoricalQuad{}, false, gneiss.WrapE2(op, []byte(bucket), []byte(id),
