@@ -51,17 +51,33 @@
 // literalIndexKey. QuadsByTriple is the S3 SPO-collapse read
 // view over those indexes. Every seek returns every Status
 // verbatim (status is opaque, S8), sorted by quad ID ascending;
-// current/historical filtering is T4.
+// current/historical filtering is T4: ReplaceContainerQuads
+// tombstones a container's live quads (store-level tombstones,
+// never payload rewrites — S5/S6) and the seeks above are the
+// CURRENT view (tombstoned quads invisible), while
+// GetQuadHistorical serves the historical view. A
+// HistoricalQuad carries a SINGLE retirement interval per
+// quad: resurrecting a quad and retiring it again overwrites
+// its tombstone metadata, so the first interval is lost from
+// that view (the substrate history versions remain the full
+// audit trail across incarnations).
 //
 // Storage layout: each namespace owns one record bucket derived
-// from the namespace (OntoBucketName: <ns>_onto) plus the edges
-// bucket EdgesNamespace(namespace) (<ns>_ontoedges). A namespace whose
+// from the namespace (OntoBucketName: <ns>_onto), the edges
+// bucket EdgesNamespace(namespace) (<ns>_ontoedges), and the
+// tombstone bucket TombstoneBucketName(namespace)
+// (<ns>_ontotomb). A namespace whose
 // derived bucket starts with _history_/_manifest_ would alias a
 // history or manifest bucket of another namespace, so it is
 // refused fail-closed (typed error in operations, panic in
 // Register), mirroring wiki. Index definitions are process memory
 // and must be re-declared after every restart: Register per
-// process, before any Put, Get, or seek.
+// process, before any Put, Get, or seek. by_container indexes
+// only rows written after Register declared it: quads written
+// before that declaration carry no by_container row, are
+// invisible to ReplaceContainerQuads, and re-putting them does
+// not heal the missing row (the found path writes nothing) —
+// T4 has no backfill mechanism for pre-declaration rows.
 //
 // Payload: canonical CBOR via records.EncodePayload carrying three
 // fields — id (the identity hex), quad (the canonical JSON bytes
@@ -83,7 +99,9 @@
 // unknown, empty, or oversize ids — such ids can never have been
 // stored — after verifying the namespace is declared.
 //
-// orphan: follow-up T3/T5 (greenfield package; first production caller lands with projections/replace or Crystallize fixture adoption)
+// orphan: follow-up T5 (greenfield package; projections and
+// container replacement ship as surface here, the first
+// production caller lands with Crystallize fixture adoption)
 package onto
 
 import (
@@ -124,6 +142,11 @@ const (
 	// literalIndexKey(Predicate, Literal.Value): predicate ||
 	// NUL || hex(sha256(value)).
 	IndexByLiteral = "by_literal"
+	// IndexByContainer indexes quad records by
+	// Provenance.AssertingContainerID verbatim; quads with an
+	// empty AssertingContainerID index nothing and are never
+	// replaced (T4).
+	IndexByContainer = "by_container"
 )
 
 // ontoBucketSuffix separates the quad-record bucket a namespace
@@ -137,6 +160,19 @@ const ontoBucketSuffix = "_onto"
 // namespace ends in _ontoedges, a quad bucket in _onto, and
 // the two can never be equal.
 const ontoEdgesSuffix = "_ontoedges"
+
+// ontoTombstonesSuffix separates the tombstone bucket a
+// namespace owns from the namespace itself. It is distinct
+// from ontoBucketSuffix and ontoEdgesSuffix, so the
+// derivations stay injective across record kinds and
+// namespaces (the wiki argument): a tombstone bucket ends in
+// _ontotomb, an edges namespace in _ontoedges, and a
+// quad bucket in _onto — the three endings can never be equal.
+// The suffix is also shorter than ontoEdgesSuffix, so the
+// existing namespace fence (derived edges name at the key
+// limit) dominates: every namespace Register accepts can
+// derive a tombstone bucket within the limit too.
+const ontoTombstonesSuffix = "_ontotomb"
 
 // Derived-bucket prefixes owned by the history substrate
 // (history.HistoryBucketName / ManifestBucketName). A namespace
@@ -299,7 +335,7 @@ func ontoBucket(namespace string) (string, error) {
 		return "", fmt.Errorf("%w: %s", ErrReservedNamespace, namespace)
 	}
 	bucket := string(OntoBucketName(namespace))
-	if len(bucket) > gneiss.MaxKeySize || len(EdgesNamespace(namespace)) > gneiss.MaxKeySize {
+	if len(bucket) > gneiss.MaxKeySize || len(EdgesNamespace(namespace)) > gneiss.MaxKeySize || len(TombstoneBucketName(namespace)) > gneiss.MaxKeySize {
 		return "", fmt.Errorf("%w: namespace bucket name exceeds %d bytes", ErrFieldTooLarge, gneiss.MaxKeySize)
 	}
 	if strings.HasPrefix(bucket, historyBucketPrefix) || strings.HasPrefix(bucket, manifestBucketPrefix) {
@@ -309,7 +345,8 @@ func ontoBucket(namespace string) (string, error) {
 }
 
 // Register declares the by_id/by_subject/by_predicate/
-// by_object/by_literal indexes on the onto bucket and, via
+// by_object/by_literal/by_container indexes on the onto
+// bucket and, via
 // edges.Register(EdgesNamespace(namespace)), the edges indexes
 // on the derived edges namespace. Re-declaration replaces (the
 // normal restart path: definitions are process memory). It
@@ -326,6 +363,7 @@ func Register(namespace string) {
 	index.Define(index.Definition{Name: IndexByPredicate, Bucket: bucket, Unique: false, Extract: predicateIndexExtractor})
 	index.Define(index.Definition{Name: IndexByObject, Bucket: bucket, Unique: false, Extract: objectIndexExtractor})
 	index.Define(index.Definition{Name: IndexByLiteral, Bucket: bucket, Unique: false, Extract: literalIndexExtractor})
+	index.Define(index.Definition{Name: IndexByContainer, Bucket: bucket, Unique: false, Extract: containerIndexExtractor})
 	edges.Register(EdgesNamespace(namespace))
 }
 
@@ -338,6 +376,7 @@ func Unregister(namespace string) {
 	index.Undefine(bucket, IndexByPredicate)
 	index.Undefine(bucket, IndexByObject)
 	index.Undefine(bucket, IndexByLiteral)
+	index.Undefine(bucket, IndexByContainer)
 	edges.Unregister(EdgesNamespace(namespace))
 }
 
@@ -449,8 +488,9 @@ func validateQuad(quad Quad) error {
 // validateQuadIndexKeys refuses quads whose derived index keys
 // exceed the engine key limit, before anything is read or
 // written (wiki sibling parity): subject NodeKey, predicate
-// verbatim, object NodeKey (object quads), and the literal
-// index key (literal quads) all ride as index values, so a key
+// verbatim, object NodeKey (object quads), the literal
+// index key (literal quads), and the asserting container id
+// (when non-empty) all ride as index values, so a key
 // over gneiss.MaxKeySize could only fail later inside substrate
 // index maintenance with an untyped error. Literal VALUES are
 // deliberately not checked — only their bounded digest rides
@@ -470,6 +510,9 @@ func validateQuadIndexKeys(quad Quad) error {
 	}
 	if quad.Literal != nil {
 		indexKeys = append(indexKeys, indexKey{"literal", literalIndexKey(quad.Predicate, quad.Literal.Value)})
+	}
+	if quad.Provenance.AssertingContainerID != "" {
+		indexKeys = append(indexKeys, indexKey{"container", quad.Provenance.AssertingContainerID})
 	}
 	for _, derivedKey := range indexKeys {
 		if len(derivedKey.key) > gneiss.MaxKeySize {
@@ -610,29 +653,50 @@ func mustMarshalCanonical(quad Quad) []byte {
 	return raw
 }
 
-// findQuadByID resolves the live record for id through the by_id
-// index. Found=false means no such quad (a clean miss, never an
-// error). Undeclared namespaces fail closed via SeekRecordIndex
-// with index.ErrNoSuchIndex.
-func findQuadByID(tx *gneiss.Tx, bucket, id string) (StoredQuad, bool, error) {
+// quadRecordCandidate couples a decoded quad with the substrate
+// record carrying it (needed to tombstone the exact record and
+// to resolve its retained history version, T4).
+type quadRecordCandidate struct {
+	stored StoredQuad
+	record records.Record
+}
+
+// findQuadRecordByID resolves the substrate record for id
+// through the by_id index, WITHOUT the tombstone overlay: it
+// answers whether a record is resolvable at the substrate
+// level (PutQuad idempotence keys on this; the current-view
+// reads apply the overlay on top). Found=false means no such
+// quad (a clean miss, never an error). Undeclared namespaces
+// fail closed via SeekRecordIndex with index.ErrNoSuchIndex.
+func findQuadRecordByID(tx *gneiss.Tx, bucket, id string) (quadRecordCandidate, bool, error) {
 	keys, errSeek := tx.SeekRecordIndex([]byte(bucket), []byte(IndexByID), []byte(id))
 	if errSeek != nil {
-		return StoredQuad{}, false, errSeek
+		return quadRecordCandidate{}, false, errSeek
 	}
 	for key := range keys {
 		rec, errGet := tx.GetRecord([]byte(bucket), append([]byte(nil), key...))
 		if errGet != nil {
-			return StoredQuad{}, false, errGet
+			return quadRecordCandidate{}, false, errGet
 		}
 		stored, errDecode := decodeQuadPayload(rec.Data)
 		if errDecode != nil {
-			return StoredQuad{}, false, errDecode
+			return quadRecordCandidate{}, false, errDecode
 		}
 		if stored.ID == id {
-			return stored, true, nil
+			return quadRecordCandidate{stored: stored, record: rec}, true, nil
 		}
 	}
-	return StoredQuad{}, false, nil
+	return quadRecordCandidate{}, false, nil
+}
+
+// findQuadByID is findQuadRecordByID without the substrate
+// record, for callers that only need the decoded quad.
+func findQuadByID(tx *gneiss.Tx, bucket, id string) (StoredQuad, bool, error) {
+	candidate, found, errFind := findQuadRecordByID(tx, bucket, id)
+	if errFind != nil || !found {
+		return StoredQuad{}, found, errFind
+	}
+	return candidate.stored, true, nil
 }
 
 // PutQuad stores quad in namespace in the SAME tx as its index
@@ -650,7 +714,11 @@ func findQuadByID(tx *gneiss.Tx, bucket, id string) (StoredQuad, bool, error) {
 // Distinct quads projecting the same (From, To, Type) share
 // one edge — the last first-insert wins its Provenance and a
 // re-put of an earlier quad rewrites nothing; the quad
-// records remain canonical.
+// records remain canonical. Putting a quad that carries a
+// tombstone (T4) resurrects it: the tombstone is cleared in
+// the same tx, so the quad is live again (a fresh record — and
+// fresh ingested_at — when the tombstoned record was deleted,
+// the normal ReplaceContainerQuads path).
 // Validation and projection happen only after the
 // existing closed validation passes, so a rejected put writes
 // no record, no edge, and no index rows. now is the store-side
@@ -721,10 +789,21 @@ func PutQuad(tx *gneiss.Tx, namespace string, quad Quad, now time.Time) (string,
 			}
 		}
 	}
+	// Resurrection: a live quad never carries a tombstone. On
+	// the normal replace path the tombstoned record was already
+	// deleted above, so this clears its tombstone row; for a
+	// quad put while still resolvable it makes the current
+	// view live again. No tombstone bucket (or row) → no write.
+	if errClear := clearTombstone(tx, namespace, id); errClear != nil {
+		return "", gneiss.WrapE2(op, []byte(bucket), []byte(id), errClear)
+	}
 	return id, nil
 }
 
-// GetQuad returns the stored quad for id. Found=false (with nil
+// GetQuad returns the stored quad for id — the CURRENT view:
+// a tombstoned quad (T4) is a clean miss here even if its
+// record were somehow still resolvable (tombstone overlay on
+// top of the substrate index pruning). Found=false (with nil
 // error) means no such quad: an empty or oversize id can never
 // have been stored, so it is a clean miss after declaration is
 // verified. Works in a read or write tx; the namespace must be
@@ -746,6 +825,15 @@ func GetQuad(tx *gneiss.Tx, namespace, id string) (StoredQuad, bool, error) {
 	if errFind != nil {
 		return StoredQuad{}, false, gneiss.WrapE2(op, []byte(bucket), []byte(id), errFind)
 	}
+	if found {
+		tombstoned, errTombstone := isTombstoned(tx, namespace, id)
+		if errTombstone != nil {
+			return StoredQuad{}, false, gneiss.WrapE2(op, []byte(bucket), []byte(id), errTombstone)
+		}
+		if tombstoned {
+			return StoredQuad{}, false, nil
+		}
+	}
 	return stored, found, nil
 }
 
@@ -758,8 +846,28 @@ func GetQuad(tx *gneiss.Tx, namespace, id string) (StoredQuad, bool, error) {
 // false-positive a seek. Corrupt stored payloads fail closed
 // with ErrCorruptQuad rather than being silently skipped.
 // Namespace shape is validated unconditionally, before the
-// empty/oversize fast path.
+// empty/oversize fast path. This is the CURRENT view: every
+// seek is the T3 surface, so tombstoned quads (T4) are
+// excluded — substrate pruning removes their index rows, and
+// the tombstone overlay below excludes any tombstoned record
+// that somehow remains resolvable.
 func seekQuads(tx *gneiss.Tx, namespace, indexName, value string, keep func(Quad) bool) ([]StoredQuad, error) {
+	candidates, errSeek := seekQuadCandidates(tx, namespace, indexName, value, keep)
+	if errSeek != nil {
+		return nil, errSeek
+	}
+	out := []StoredQuad{}
+	for _, candidate := range candidates {
+		out = append(out, candidate.stored)
+	}
+	return out, nil
+}
+
+// seekQuadCandidates is seekQuads retaining the substrate
+// record per quad (ReplaceContainerQuads tombstones by exact
+// record). Same validation, fast path, keep filter, tombstone
+// overlay, and ID-ascending order as seekQuads.
+func seekQuadCandidates(tx *gneiss.Tx, namespace, indexName, value string, keep func(Quad) bool) ([]quadRecordCandidate, error) {
 	const op = "onto-seek-quads"
 	bucket, errValidate := ontoBucket(namespace)
 	if errValidate != nil {
@@ -772,13 +880,13 @@ func seekQuads(tx *gneiss.Tx, namespace, indexName, value string, keep func(Quad
 		if _, declared := index.Lookup(bucket, indexName); !declared {
 			return nil, gneiss.WrapE2(op, []byte(bucket), []byte(indexName), index.ErrNoSuchIndex)
 		}
-		return []StoredQuad{}, nil
+		return []quadRecordCandidate{}, nil
 	}
 	keys, errSeek := tx.SeekRecordIndex([]byte(bucket), []byte(indexName), []byte(value))
 	if errSeek != nil {
 		return nil, gneiss.WrapE2(op, []byte(bucket), []byte(indexName), errSeek)
 	}
-	out := []StoredQuad{}
+	out := []quadRecordCandidate{}
 	for key := range keys {
 		rec, errGet := tx.GetRecord([]byte(bucket), append([]byte(nil), key...))
 		if errGet != nil {
@@ -791,10 +899,17 @@ func seekQuads(tx *gneiss.Tx, namespace, indexName, value string, keep func(Quad
 		if keep != nil && !keep(stored.Quad) {
 			continue
 		}
-		out = append(out, stored)
+		tombstoned, errTombstone := isTombstoned(tx, namespace, stored.ID)
+		if errTombstone != nil {
+			return nil, gneiss.WrapE2(op, []byte(bucket), []byte(indexName), errTombstone)
+		}
+		if tombstoned {
+			continue
+		}
+		out = append(out, quadRecordCandidate{stored: stored, record: rec})
 	}
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].ID < out[j].ID
+		return out[i].stored.ID < out[j].stored.ID
 	})
 	return out, nil
 }
