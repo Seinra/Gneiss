@@ -48,6 +48,17 @@ The owner declares one scope line per MINOR before its first tag. Open:
   to page writes). Anything outside that list opens `2.6`.
   Owner-declared 2026-12-30; tagged `v2.5.0` (GitHub release
   with windows/amd64 binary + `SHA256SUMS.txt`).
+- `2.6`: onto domain schema — ontology-quad records over the
+  substrate primitives (full-content SHA-256 identity including
+  provenance and verbatim source `RecordedAt`, store-side
+  `ingested_at` outside identity, idempotent put/get),
+  hybrid projections (same-Tx edges under a derived namespace
+  for object quads, predicate+value-digest literal index),
+  seeks plus the `QuadsByTriple` SPO-collapse read view, and
+  atomic whole-container replacement with store-level
+  tombstones (`ReplaceContainerQuads`, `GetQuadHistorical`).
+  Anything outside that list opens `2.7`.
+  Owner-declared 2026-12-31.
 
 ## Single source of truth
 

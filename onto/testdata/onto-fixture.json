@@ -1,0 +1,80 @@
+[
+  {
+    "subject": {
+      "universe": "codebase",
+      "id": "module\u0000a.go\u0000a\u00000",
+      "kind": "Module",
+      "label": "a"
+    },
+    "predicate": "defines",
+    "raw_type": "contains",
+    "governed": true,
+    "object": {
+      "universe": "codebase",
+      "id": "function\u0000a.go\u0000Run\u00001",
+      "kind": "Function",
+      "label": "Run"
+    },
+    "graph": "codebase",
+    "provenance": {
+      "origin": "parsed",
+      "node_key": "module\u0000a.go\u0000a\u00000",
+      "recorded_at": "0001-01-01T00:00:00Z"
+    },
+    "temporal": {},
+    "status": "current"
+  },
+  {
+    "subject": {
+      "universe": "wiki",
+      "id": "aaa111",
+      "kind": "guide",
+      "label": "Alpha Guide"
+    },
+    "predicate": "links",
+    "raw_type": "links",
+    "governed": false,
+    "object": {
+      "universe": "wiki",
+      "id": "Ghost Title",
+      "label": "Ghost Title"
+    },
+    "graph": "wiki",
+    "provenance": {
+      "origin": "extracted",
+      "asserting_container_id": "aaa111",
+      "asserting_path": "wiki/alpha.md",
+      "audit_verdict": "confirmed",
+      "recorded_at": "2026-12-01T10:00:00Z"
+    },
+    "temporal": {},
+    "status": "current"
+  },
+  {
+    "subject": {
+      "universe": "wiki",
+      "id": "aaa111",
+      "kind": "guide",
+      "label": "Alpha Guide"
+    },
+    "predicate": "links",
+    "raw_type": "links",
+    "governed": false,
+    "object": {
+      "universe": "wiki",
+      "id": "bbb222",
+      "kind": "reference",
+      "label": "Beta Notes"
+    },
+    "graph": "wiki",
+    "provenance": {
+      "origin": "extracted",
+      "asserting_container_id": "aaa111",
+      "asserting_path": "wiki/alpha.md",
+      "audit_verdict": "confirmed",
+      "recorded_at": "2026-12-01T10:00:00Z"
+    },
+    "temporal": {},
+    "status": "current"
+  }
+]

@@ -144,3 +144,19 @@ coupled to page writes) — producer parsing and link derivation stay
 consumer-side.
 Source: [`wiki/`](../wiki/) ·
 [API](https://pkg.go.dev/github.com/Seinra/gneiss/v2/wiki)
+
+### `onto/`
+
+Ontology-quad schema: identity is the full-content lowercase-hex SHA-256 incl. provenance and the verbatim source `RecordedAt`
+(zero = valid unknown); store-side `ingested_at` stays outside identity, so `PutQuad`/`GetQuad` are idempotent (same ID,
+no second record, edge, or history version). Object quads project a same-Tx edge under `EdgesNamespace` (`<ns>_ontoedges`,
+`NodeKey` endpoints); literal quads ride a predicate+value-digest `by_literal` index, never fake nodes. Seeks by subject/
+predicate/object/literal, plus `QuadsByTriple`, the SPO-collapse read view (collapse is never identity). `ReplaceContainerQuads`
+atomically replaces a whole container via store-level tombstones (`superseded_by`/`retired_at`, payload never rewritten);
+`GetQuadHistorical` serves the retained-history payload, and the current view excludes tombstoned quads by construction.
+Limits, plainly: `HistoricalQuad` keeps a single retirement interval (substrate history is the full audit trail);
+`by_container` indexes only rows written after `Register` (no backfill); a collapsed edge takes last-first-insert provenance
+under `PutQuad` but first-live-by-ID provenance after a replace. Builders/extraction and governed predicate semantics stay
+consumer-side: Gneiss stores producer output verbatim, fixture-tested against real Crystallize quads ([`onto/fixture_test.go`](../onto/fixture_test.go)).
+Source: [`onto/`](../onto/) ·
+[API](https://pkg.go.dev/github.com/Seinra/gneiss/v2/onto)

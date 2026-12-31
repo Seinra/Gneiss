@@ -66,6 +66,10 @@ engine — domains are packages on top.
 | Vector sidecar | `Index`/`Search`/`Rebuild` over a versioned on-disk store, per-handle `Pin` snapshots | `vector/` |
 | SQLite import (W14) | SQLite/Limbo dump import harness over records, chunks, history, and vectors | `internal/importsqlite/w14.go` |
 | WAL sidecar | `<db>.wal` commit log; explicit `CheckpointWAL` / `CheckpointIfNeeded` — normal commits never auto-checkpoint | `db.go`, `internal/wal/wal.go` |
+| Edges | Generic directed edges: `(From, To, Type)` identity, opaque provenance, `by_from`/`by_to`/`by_type` indexes maintained in-Tx (`Register`, `Put`, `Out`/`In`/`ByType`) | `edges/` |
+| CodeGraph | Stable-ID nodes with file provenance and graph edges over `edges/` (`calls`/`imports`/`contains`/`tested_by` as data); `BlastRadius` reverse reachability | `codegraph/` |
+| Wiki | Page records with path identity, wikilink edges on a derived links bucket, tombstone delete, and positional FTS over page fields | `wiki/` |
+| Onto | Ontology quads with full-content SHA-256 identity (incl. provenance), same-Tx edge projection for object quads, `by_literal` index for literals, and container replace via tombstones | `onto/` |
 
 ## Documentation
 
@@ -85,21 +89,15 @@ engine — domains are packages on top.
 
 ### Installing
 
-To start using `gneiss` as a library:
-
-```sh
-$ go get github.com/Seinra/gneiss/v2@latest
-```
-
 Prerequisites, version pinning, and a runnable first program live in the
 [Quickstart](docs/quickstart.md).
 
-To run the command line utility, execute:
+To run the command line utility without installing it, execute:
 ```sh
 $ go run github.com/Seinra/gneiss/v2/cmd/gneiss@latest
 ```
 
-Run `go install` to install the `gneiss` command line utility into
+Or run `go install` to install the `gneiss` command line utility into
 your `$GOBIN` path, which defaults to `$GOPATH/bin` or `$HOME/go/bin` if the
 `GOPATH` environment variable is not set.
 ```sh
