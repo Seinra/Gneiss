@@ -10,14 +10,22 @@ package onto_test
 // snapshotInputs) through the real BuildSnapshot in the producer
 // repo via a temporary `go test -overlay` injected test (zero writes
 // into the Crystallize tree; porcelain verified empty). The fixture
-// is the merged .Quads slice, in producer sort order:
+// is the merged .Quads slice holding three quads:
 //
-//	[0] codebase module -defines(raw contains)-> function Run
-//	    (RecordedAt zero, spelled 0001-01-01T00:00:00Z)
-//	[1] wiki aaa111 -links-> "Ghost Title" (unresolved plain link:
-//	    OBJECT quad with the raw title as ID, empty Kind — never a
-//	    literal; builders.go plain-link path)
-//	[2] wiki aaa111 -links-> bbb222 "Beta Notes" (resolved by title)
+//   - codebase module -defines(raw contains)-> function Run
+//     (RecordedAt zero, spelled 0001-01-01T00:00:00Z)
+//   - wiki aaa111 -links-> "Ghost Title" (unresolved plain link:
+//     OBJECT quad with the raw title as ID, empty Kind — never a
+//     literal; builders.go plain-link path)
+//   - wiki aaa111 -links-> bbb222 "Beta Notes" (resolved by title)
+//
+// Tests resolve fixture quads by IDENTITY, never by slice position:
+// object quads by (subject universe+ID, predicate, object
+// universe+ID), the codebase quad by (graph, subject universe+ID,
+// predicate), failing loudly on zero or multiple matches. Producer
+// sort order is not part of the consumer contract — a regenerated
+// fixture in a different order must bind the same quads (pinned by
+// TestOntoFixtureIdentityResolutionOrderRobust).
 //
 // All three entries carry Z-spelled RecordedAt (2 wiki stamps
 // 2026-12-01T10:00:00Z + 1 codebase zero). There are NO literal quads
@@ -112,34 +120,139 @@ func ontoFixtureRecordedAtSpelling(t *testing.T, raw json.RawMessage) string {
 	return probe.Provenance.RecordedAt
 }
 
-// ontoFixturePutAll puts every quad in one tx and returns the IDs in
-// fixture order.
-func ontoFixturePutAll(t *testing.T, db *gneiss.DB, namespace string, quads []onto.Quad) []string {
+// ontoFixtureBoundQuad pairs a fixture quad with the ID PutQuad
+// returned for it. The pair is built in the same put iteration, so
+// resolving a bound quad by identity never depends on slice position.
+type ontoFixtureBoundQuad struct {
+	quad onto.Quad
+	id   string
+}
+
+// ontoFixturePutAll puts every quad in one tx and returns each quad
+// paired with its PutQuad ID.
+func ontoFixturePutAll(t *testing.T, db *gneiss.DB, namespace string, quads []onto.Quad) []ontoFixtureBoundQuad {
 	t.Helper()
 	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
-	ids := make([]string, len(quads))
+	bound := make([]ontoFixtureBoundQuad, len(quads))
 	require.NoError(t, db.Update(func(tx *gneiss.Tx) error {
 		for i, quad := range quads {
 			id, errPut := onto.PutQuad(tx, namespace, quad, now)
 			if errPut != nil {
 				return errPut
 			}
-			ids[i] = id
+			bound[i] = ontoFixtureBoundQuad{quad: quad, id: id}
 		}
 		return nil
 	}))
-	return ids
+	return bound
 }
 
-func ontoFixtureFindByObjectID(t *testing.T, quads []onto.Quad, objectID string) onto.Quad {
+func ontoFixtureMatchesObjectQuad(quad onto.Quad, subjectUniverse, subjectID, predicate, objectUniverse, objectID string) bool {
+	return quad.Object != nil &&
+		quad.Subject.Universe == subjectUniverse && quad.Subject.ID == subjectID &&
+		quad.Predicate == predicate &&
+		quad.Object.Universe == objectUniverse && quad.Object.ID == objectID
+}
+
+func ontoFixtureMatchesGraphSubjectPredicate(quad onto.Quad, graph, subjectUniverse, subjectID, predicate string) bool {
+	return quad.Graph == graph &&
+		quad.Subject.Universe == subjectUniverse && quad.Subject.ID == subjectID &&
+		quad.Predicate == predicate
+}
+
+// ontoFixtureOnlyObjectQuad resolves the unique fixture quad with the
+// given (subject universe+ID, predicate, object universe+ID)
+// identity. Zero or multiple matches fail loudly: identity
+// resolution must never silently bind a slice position.
+func ontoFixtureOnlyObjectQuad(t *testing.T, quads []onto.Quad, subjectUniverse, subjectID, predicate, objectUniverse, objectID string) onto.Quad {
 	t.Helper()
+	var matches []onto.Quad
 	for _, quad := range quads {
-		if quad.Object != nil && quad.Object.ID == objectID {
-			return quad
+		if ontoFixtureMatchesObjectQuad(quad, subjectUniverse, subjectID, predicate, objectUniverse, objectID) {
+			matches = append(matches, quad)
 		}
 	}
-	t.Fatalf("no fixture quad with object ID %q", objectID)
-	return onto.Quad{}
+	require.Len(t, matches, 1, "fixture must contain exactly one quad for object identity (%s/%s -%s-> %s/%s), found %d",
+		subjectUniverse, subjectID, predicate, objectUniverse, objectID, len(matches))
+	return matches[0]
+}
+
+// ontoFixtureOnlyGraphSubjectPredicateQuad resolves the unique
+// fixture quad by (graph, subject universe+ID, predicate).
+func ontoFixtureOnlyGraphSubjectPredicateQuad(t *testing.T, quads []onto.Quad, graph, subjectUniverse, subjectID, predicate string) onto.Quad {
+	t.Helper()
+	var matches []onto.Quad
+	for _, quad := range quads {
+		if ontoFixtureMatchesGraphSubjectPredicate(quad, graph, subjectUniverse, subjectID, predicate) {
+			matches = append(matches, quad)
+		}
+	}
+	require.Len(t, matches, 1, "fixture must contain exactly one quad for graph identity (%s, %s/%s, %s), found %d",
+		graph, subjectUniverse, subjectID, predicate, len(matches))
+	return matches[0]
+}
+
+// ontoFixtureOnlyBoundObjectQuad is ontoFixtureOnlyObjectQuad over
+// bound (quad, put ID) pairs.
+func ontoFixtureOnlyBoundObjectQuad(t *testing.T, bound []ontoFixtureBoundQuad, subjectUniverse, subjectID, predicate, objectUniverse, objectID string) ontoFixtureBoundQuad {
+	t.Helper()
+	var matches []ontoFixtureBoundQuad
+	for _, candidate := range bound {
+		if ontoFixtureMatchesObjectQuad(candidate.quad, subjectUniverse, subjectID, predicate, objectUniverse, objectID) {
+			matches = append(matches, candidate)
+		}
+	}
+	require.Len(t, matches, 1, "fixture must contain exactly one bound quad for object identity (%s/%s -%s-> %s/%s), found %d",
+		subjectUniverse, subjectID, predicate, objectUniverse, objectID, len(matches))
+	return matches[0]
+}
+
+// ontoFixtureOnlyBoundGraphSubjectPredicateQuad is
+// ontoFixtureOnlyGraphSubjectPredicateQuad over bound pairs.
+func ontoFixtureOnlyBoundGraphSubjectPredicateQuad(t *testing.T, bound []ontoFixtureBoundQuad, graph, subjectUniverse, subjectID, predicate string) ontoFixtureBoundQuad {
+	t.Helper()
+	var matches []ontoFixtureBoundQuad
+	for _, candidate := range bound {
+		if ontoFixtureMatchesGraphSubjectPredicate(candidate.quad, graph, subjectUniverse, subjectID, predicate) {
+			matches = append(matches, candidate)
+		}
+	}
+	require.Len(t, matches, 1, "fixture must contain exactly one bound quad for graph identity (%s, %s/%s, %s), found %d",
+		graph, subjectUniverse, subjectID, predicate, len(matches))
+	return matches[0]
+}
+
+// ontoFixtureRawEntriesByOracleID indexes raw fixture entries by the
+// independent oracle ID of their strict-decoded quad, so a raw entry
+// is bound to its quad by identity, never by position.
+func ontoFixtureRawEntriesByOracleID(t *testing.T, rawEntries []json.RawMessage) map[string]json.RawMessage {
+	t.Helper()
+	byOracle := map[string]json.RawMessage{}
+	for _, rawEntry := range rawEntries {
+		var decoded onto.Quad
+		decoder := json.NewDecoder(bytes.NewReader(rawEntry))
+		decoder.DisallowUnknownFields()
+		require.NoError(t, decoder.Decode(&decoded), "raw fixture entry must strict-decode")
+		oracleID := ontoOracleID(t, decoded)
+		_, duplicate := byOracle[oracleID]
+		require.False(t, duplicate, "duplicate fixture quad identity %s", oracleID)
+		byOracle[oracleID] = rawEntry
+	}
+	return byOracle
+}
+
+// ontoFixtureIDsByOracleID indexes bound put IDs by the independent
+// oracle ID of their quad.
+func ontoFixtureIDsByOracleID(t *testing.T, bound []ontoFixtureBoundQuad) map[string]string {
+	t.Helper()
+	byOracle := map[string]string{}
+	for _, candidate := range bound {
+		oracleID := ontoOracleID(t, candidate.quad)
+		_, duplicate := byOracle[oracleID]
+		require.False(t, duplicate, "duplicate fixture quad identity %s", oracleID)
+		byOracle[oracleID] = candidate.id
+	}
+	return byOracle
 }
 
 // TestOntoFixtureStrictDecode pins pin 1: the real producer bytes
@@ -170,7 +283,7 @@ func TestOntoFixtureStrictDecode(t *testing.T) {
 	require.Equal(t, 1, codebaseCount)
 	require.Equal(t, 0, literalCount, "no literal quads in the persisted-universe fixture (S7)")
 
-	beta := ontoFixtureFindByObjectID(t, quads, "bbb222")
+	beta := ontoFixtureOnlyObjectQuad(t, quads, "wiki", "aaa111", "links", "wiki", "bbb222")
 	require.Equal(t, ontoFixtureAlphaSubject(), beta.Subject)
 	require.Equal(t, "links", beta.Predicate)
 	require.Equal(t, "links", beta.RawType)
@@ -185,13 +298,13 @@ func TestOntoFixtureStrictDecode(t *testing.T) {
 	// Ghost handling, true producer shape: unresolved plain link is an
 	// OBJECT quad preserving the raw entry as ID/Label with empty Kind
 	// (builders.go plain-link path) — not a literal, never dropped.
-	ghost := ontoFixtureFindByObjectID(t, quads, "Ghost Title")
+	ghost := ontoFixtureOnlyObjectQuad(t, quads, "wiki", "aaa111", "links", "wiki", "Ghost Title")
 	require.Equal(t, ontoFixtureAlphaSubject(), ghost.Subject)
 	require.Equal(t, "links", ghost.Predicate)
 	require.Equal(t, onto.Node{Universe: "wiki", ID: "Ghost Title", Label: "Ghost Title"}, *ghost.Object)
 	require.Nil(t, ghost.Literal)
 
-	codebase := ontoFixtureFindByObjectID(t, quads, "function\x00a.go\x00Run\x001")
+	codebase := ontoFixtureOnlyGraphSubjectPredicateQuad(t, quads, "codebase", "codebase", "module\x00a.go\x00a\x000", "defines")
 	require.Equal(t, "defines", codebase.Predicate, "governed contains+module maps to defines")
 	require.Equal(t, "contains", codebase.RawType)
 	require.True(t, codebase.Governed)
@@ -214,19 +327,24 @@ func TestOntoFixtureIdentityOracleMatchesPutQuad(t *testing.T) {
 
 	quads := loadOntoFixtureQuads(t)
 	rawEntries := loadOntoFixtureRawEntries(t)
-	require.Len(t, rawEntries, len(quads), "raw entries align with decoded quads by index")
+	boundQuads := ontoFixturePutAll(t, db, namespace, quads)
+	rawByOracle := ontoFixtureRawEntriesByOracleID(t, rawEntries)
+	require.Len(t, rawByOracle, len(boundQuads), "every bound fixture quad must resolve exactly one raw entry by identity")
 
-	putIDs := ontoFixturePutAll(t, db, namespace, quads)
-	for i, quad := range quads {
-		require.Equal(t, ontoOracleID(t, quad), putIDs[i],
-			"quad %d: independent oracle ID must equal PutQuad ID", i)
+	for _, bound := range boundQuads {
+		oracleID := ontoOracleID(t, bound.quad)
+		require.Equal(t, oracleID, bound.id,
+			"quad %s/%s -%s->: independent oracle ID must equal PutQuad ID",
+			bound.quad.Subject.Universe, bound.quad.Subject.ID, bound.quad.Predicate)
 
+		rawEntry, resolved := rawByOracle[oracleID]
+		require.True(t, resolved, "raw entry must resolve by identity for quad %s", bound.id)
 		var fromRaw onto.Quad
-		decoder := json.NewDecoder(bytes.NewReader(rawEntries[i]))
+		decoder := json.NewDecoder(bytes.NewReader(rawEntry))
 		decoder.DisallowUnknownFields()
-		require.NoError(t, decoder.Decode(&fromRaw), "raw entry %d strict-decodes", i)
-		require.Equal(t, putIDs[i], ontoOracleID(t, fromRaw),
-			"quad %d: oracle from RAW fixture entry must equal PutQuad ID", i)
+		require.NoError(t, decoder.Decode(&fromRaw), "raw entry for quad %s must strict-decode", bound.id)
+		require.Equal(t, bound.id, ontoOracleID(t, fromRaw),
+			"quad %s: oracle from RAW fixture entry must equal PutQuad ID", bound.id)
 	}
 }
 
@@ -247,20 +365,29 @@ func TestOntoFixtureByteCompat(t *testing.T) {
 
 	quads := loadOntoFixtureQuads(t)
 	rawEntries := loadOntoFixtureRawEntries(t)
-	putIDs := ontoFixturePutAll(t, db, namespace, quads)
+	boundQuads := ontoFixturePutAll(t, db, namespace, quads)
+	putIDByOracle := ontoFixtureIDsByOracleID(t, boundQuads)
 
 	utcCount, offsetCount := 0, 0
-	for i, rawEntry := range rawEntries {
+	for _, rawEntry := range rawEntries {
+		var quad onto.Quad
+		decoder := json.NewDecoder(bytes.NewReader(rawEntry))
+		decoder.DisallowUnknownFields()
+		require.NoError(t, decoder.Decode(&quad), "raw fixture entry must strict-decode")
+		putID, resolved := putIDByOracle[ontoOracleID(t, quad)]
+		require.True(t, resolved, "raw entry %s/%s -%s-> must resolve to a put fixture quad by identity",
+			quad.Subject.Universe, quad.Subject.ID, quad.Predicate)
 		spelling := ontoFixtureRecordedAtSpelling(t, rawEntry)
 		compactRaw := ontoFixtureCompactJSON(t, rawEntry)
-		canonical := ontoFixtureCanonicalJSON(t, quads[i])
+		canonical := ontoFixtureCanonicalJSON(t, quad)
 		if strings.HasSuffix(spelling, "Z") {
 			utcCount++
 			require.Equal(t, compactRaw, canonical,
-				"entry %d (%s): UTC-spelled bytes must round-trip byte-exact", i, spelling)
+				"entry %s/%s -%s-> (%s): UTC-spelled bytes must round-trip byte-exact",
+				quad.Subject.Universe, quad.Subject.ID, quad.Predicate, spelling)
 			rawSum := sha256.Sum256([]byte(compactRaw))
-			require.Equal(t, putIDs[i], hex.EncodeToString(rawSum[:]),
-				"entry %d: sha256 of raw producer bytes must equal PutQuad ID", i)
+			require.Equal(t, putID, hex.EncodeToString(rawSum[:]),
+				"entry %s: sha256 of raw producer bytes must equal PutQuad ID", putID)
 		} else {
 			offsetCount++
 			// Offset-spelled: onto canonicalizes to UTC, so exact bytes
@@ -268,13 +395,13 @@ func TestOntoFixtureByteCompat(t *testing.T) {
 			// and the instant must be preserved.
 			parsed, errParse := time.Parse(time.RFC3339Nano, spelling)
 			require.NoError(t, errParse)
-			require.True(t, parsed.Equal(quads[i].Provenance.RecordedAt),
-				"entry %d: decoded instant must preserve the raw offset instant", i)
-			require.Equal(t, putIDs[i], ontoOracleID(t, quads[i]),
-				"entry %d: oracle over canonical (UTC) form must equal PutQuad ID", i)
+			require.True(t, parsed.Equal(quad.Provenance.RecordedAt),
+				"entry %s: decoded instant must preserve the raw offset instant", putID)
+			require.Equal(t, putID, ontoOracleID(t, quad),
+				"entry %s: oracle over canonical (UTC) form must equal PutQuad ID", putID)
 		}
 	}
-	t.Logf("byte-compat buckets: utc-spelled=%d offset-spelled=%d total=%d", utcCount, offsetCount, len(quads))
+	t.Logf("byte-compat buckets: utc-spelled=%d offset-spelled=%d total=%d", utcCount, offsetCount, len(rawEntries))
 	require.Equal(t, 3, utcCount, "pinned bucket count: all current entries are Z-spelled")
 	require.Equal(t, 0, offsetCount, "pinned bucket count: no offset-spelled entries today; re-pin if the producer gains one")
 }
@@ -289,9 +416,15 @@ func TestOntoFixtureConsumerFlow(t *testing.T) {
 	ontoRegister(t, namespace)
 
 	quads := loadOntoFixtureQuads(t)
-	putIDs := ontoFixturePutAll(t, db, namespace, quads)
-	betaID := putIDs[2]
-	ghostID := putIDs[1]
+	boundQuads := ontoFixturePutAll(t, db, namespace, quads)
+	betaBound := ontoFixtureOnlyBoundObjectQuad(t, boundQuads, "wiki", "aaa111", "links", "wiki", "bbb222")
+	require.Equal(t, ontoFixtureBetaObject(), *betaBound.quad.Object, "Beta binding must resolve the Beta object")
+	require.Equal(t, ontoFixtureAlphaSubject(), betaBound.quad.Subject)
+	ghostBound := ontoFixtureOnlyBoundObjectQuad(t, boundQuads, "wiki", "aaa111", "links", "wiki", "Ghost Title")
+	require.Equal(t, onto.Node{Universe: "wiki", ID: "Ghost Title", Label: "Ghost Title"}, *ghostBound.quad.Object, "Ghost binding must resolve the Ghost object")
+	codebaseBound := ontoFixtureOnlyBoundGraphSubjectPredicateQuad(t, boundQuads, "codebase", "codebase", "module\x00a.go\x00a\x000", "defines")
+	betaID := betaBound.id
+	ghostID := ghostBound.id
 
 	var bySubject, byTriple, byGhostObject, byLiteral []onto.StoredQuad
 	var defines []onto.StoredQuad
@@ -339,12 +472,13 @@ func TestOntoFixtureConsumerFlow(t *testing.T) {
 	require.Empty(t, byLiteral, "Ghost Title is an object endpoint, never a literal value")
 
 	require.Len(t, defines, 1, "codebase defines quad resolves by predicate")
-	require.Equal(t, putIDs[0], defines[0].ID)
+	require.Equal(t, codebaseBound.id, defines[0].ID)
 
-	for i, quad := range quads {
-		stored, found := ontoGetQuad(t, db, namespace, putIDs[i])
-		require.True(t, found, "fixture quad %d must be retrievable by ID", i)
-		ontoRequireQuadEqual(t, quad, stored.Quad)
+	for _, bound := range boundQuads {
+		stored, found := ontoGetQuad(t, db, namespace, bound.id)
+		require.True(t, found, "fixture quad %s/%s -%s-> must be retrievable by ID",
+			bound.quad.Subject.Universe, bound.quad.Subject.ID, bound.quad.Predicate)
+		ontoRequireQuadEqual(t, bound.quad, stored.Quad)
 	}
 }
 
@@ -358,10 +492,23 @@ func TestOntoFixtureSupersedeFlow(t *testing.T) {
 	ontoRegister(t, namespace)
 
 	quads := loadOntoFixtureQuads(t)
-	putIDs := ontoFixturePutAll(t, db, namespace, quads)
-	codebaseID, ghostID, betaID := putIDs[0], putIDs[1], putIDs[2]
-	oldBeta := quads[2]
-	oldGhost := quads[1]
+	boundQuads := ontoFixturePutAll(t, db, namespace, quads)
+	// Resolve old Alpha quads by object identity BEFORE retargeting:
+	// the Beta binding must be proven to be Beta (full object node),
+	// so retargeting the Ghost link instead is impossible silently.
+	betaBound := ontoFixtureOnlyBoundObjectQuad(t, boundQuads, "wiki", "aaa111", "links", "wiki", "bbb222")
+	require.Equal(t, ontoFixtureBetaObject(), *betaBound.quad.Object,
+		"supersede must retarget the Beta link, not Ghost")
+	require.Equal(t, ontoFixtureAlphaSubject(), betaBound.quad.Subject)
+	ghostBound := ontoFixtureOnlyBoundObjectQuad(t, boundQuads, "wiki", "aaa111", "links", "wiki", "Ghost Title")
+	require.Equal(t, onto.Node{Universe: "wiki", ID: "Ghost Title", Label: "Ghost Title"}, *ghostBound.quad.Object,
+		"Ghost binding must resolve the Ghost object")
+	codebaseBound := ontoFixtureOnlyBoundGraphSubjectPredicateQuad(t, boundQuads, "codebase", "codebase", "module\x00a.go\x00a\x000", "defines")
+	betaID := betaBound.id
+	ghostID := ghostBound.id
+	codebaseID := codebaseBound.id
+	oldBeta := betaBound.quad
+	oldGhost := ghostBound.quad
 
 	const newContainerID = "aaa111v2"
 	// Supersede mints a new container ID and a new Updated stamp
@@ -453,6 +600,46 @@ func TestOntoFixtureSupersedeFlow(t *testing.T) {
 	require.Equal(t, newBetaID, byNewSubject[0].ID)
 }
 
+// TestOntoFixtureIdentityResolutionOrderRobust pins R2-001:
+// fixture quads are bound by identity, never slice position.
+// Reversing the decoded fixture slice deterministically must
+// resolve the same Beta/Ghost/codebase quads with the same PutQuad
+// IDs as natural order — a positional binding would bind a
+// different quad in reversed order and fail here.
+func TestOntoFixtureIdentityResolutionOrderRobust(t *testing.T) {
+	db := ontoOpenDB(t)
+	namespace := "ontofixtureorder"
+	ontoRegister(t, namespace)
+
+	quads := loadOntoFixtureQuads(t)
+	reversedQuads := make([]onto.Quad, len(quads))
+	for i, quad := range quads {
+		reversedQuads[len(quads)-1-i] = quad
+	}
+
+	resolveAll := func(label string, bound []ontoFixtureBoundQuad) (beta, ghost, codebase ontoFixtureBoundQuad) {
+		t.Helper()
+		beta = ontoFixtureOnlyBoundObjectQuad(t, bound, "wiki", "aaa111", "links", "wiki", "bbb222")
+		require.Equal(t, ontoFixtureBetaObject(), *beta.quad.Object, "%s: Beta resolution must bind the Beta object", label)
+		require.Equal(t, ontoFixtureAlphaSubject(), beta.quad.Subject, "%s: Beta subject", label)
+		ghost = ontoFixtureOnlyBoundObjectQuad(t, bound, "wiki", "aaa111", "links", "wiki", "Ghost Title")
+		require.Equal(t, onto.Node{Universe: "wiki", ID: "Ghost Title", Label: "Ghost Title"}, *ghost.quad.Object, "%s: Ghost resolution must bind the Ghost object", label)
+		codebase = ontoFixtureOnlyBoundGraphSubjectPredicateQuad(t, bound, "codebase", "codebase", "module\x00a.go\x00a\x000", "defines")
+		require.Equal(t, "defines", codebase.quad.Predicate, "%s: codebase resolution must bind the defines quad", label)
+		return beta, ghost, codebase
+	}
+
+	naturalBeta, naturalGhost, naturalCodebase := resolveAll("natural order", ontoFixturePutAll(t, db, namespace, quads))
+	reversedBeta, reversedGhost, reversedCodebase := resolveAll("reversed order", ontoFixturePutAll(t, db, namespace, reversedQuads))
+
+	require.Equal(t, naturalBeta.quad, reversedBeta.quad, "reversed order must resolve the same Beta quad")
+	require.Equal(t, naturalBeta.id, reversedBeta.id, "reversed order must resolve the same Beta ID")
+	require.Equal(t, naturalGhost.quad, reversedGhost.quad, "reversed order must resolve the same Ghost quad")
+	require.Equal(t, naturalGhost.id, reversedGhost.id, "reversed order must resolve the same Ghost ID")
+	require.Equal(t, naturalCodebase.quad, reversedCodebase.quad, "reversed order must resolve the same codebase quad")
+	require.Equal(t, naturalCodebase.id, reversedCodebase.id, "reversed order must resolve the same codebase ID")
+}
+
 // TestOntoFixtureMutationKillsIdentity pins pin 6: tampering one label
 // byte in a copy of the raw Beta entry mints a different identity —
 // the cross-implementation oracle is sensitive to producer bytes.
@@ -463,11 +650,16 @@ func TestOntoFixtureMutationKillsIdentity(t *testing.T) {
 
 	quads := loadOntoFixtureQuads(t)
 	rawEntries := loadOntoFixtureRawEntries(t)
-	putIDs := ontoFixturePutAll(t, db, namespace, quads)
-	betaID := putIDs[2]
+	boundQuads := ontoFixturePutAll(t, db, namespace, quads)
+	betaBound := ontoFixtureOnlyBoundObjectQuad(t, boundQuads, "wiki", "aaa111", "links", "wiki", "bbb222")
+	require.Equal(t, ontoFixtureBetaObject(), *betaBound.quad.Object, "mutation must tamper the Beta entry")
+	betaID := betaBound.id
+	rawByOracle := ontoFixtureRawEntriesByOracleID(t, rawEntries)
+	betaRaw, resolved := rawByOracle[ontoOracleID(t, betaBound.quad)]
+	require.True(t, resolved, "Beta raw entry must resolve by identity")
 
-	tamperedRaw := bytes.Replace(rawEntries[2], []byte("Beta Notes"), []byte("Beta NoteX"), 1)
-	require.NotEqual(t, ontoFixtureCompactJSON(t, rawEntries[2]), ontoFixtureCompactJSON(t, tamperedRaw),
+	tamperedRaw := bytes.Replace(betaRaw, []byte("Beta Notes"), []byte("Beta NoteX"), 1)
+	require.NotEqual(t, ontoFixtureCompactJSON(t, betaRaw), ontoFixtureCompactJSON(t, tamperedRaw),
 		"one-byte label tamper must change the entry bytes")
 
 	var tampered onto.Quad
