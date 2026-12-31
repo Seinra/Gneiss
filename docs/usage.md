@@ -545,6 +545,9 @@ internal `wal.Writer`; outside `internal/wal`, use the `DB`-level helpers.)
 
 ### Mmap and sync policy
 
+Selected mmap and sync options only — this table is not an exhaustive
+listing of `Options` fields.
+
 | Option | Default | Effect |
 |--------|---------|--------|
 | `MaxSize` | `0` (no limit) | Refuses growth past this data-file size with an error instead of growing. |

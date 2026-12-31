@@ -69,7 +69,7 @@ Example:
   
   ```bash
   $ gneiss version
-  Gneiss Version: 2.3.0
+  Gneiss Version: 2.6.0
   Go Version: go1.27.3
   Go OS/Arch: darwin/arm64
   ```

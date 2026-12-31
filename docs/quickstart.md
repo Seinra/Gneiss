@@ -22,7 +22,7 @@ This retrieves the library and updates your `go.mod` and `go.sum` files.
 For reproducible builds, pin an exact release instead of `@latest`:
 
 ```sh
-go get github.com/Seinra/gneiss/v2@v2.3.0
+go get github.com/Seinra/gneiss/v2@v2.6.0
 ```
 
 The module path is lowercase `gneiss` with the `/v2` major-version suffix;
