@@ -26,14 +26,42 @@
 // re-putting a quad returns the same ID and preserves the first
 // ingested_at (idempotent put, one record).
 //
+// Projections and seeks (T3, S4): an object quad also projects
+// one edge in the same tx onto the edges bucket
+// EdgesNamespace(namespace) (<ns>_ontoedges) — registered under
+// that derived name, never the namespace itself: index.
+// BucketForType is the identity, so a verbatim edges bucket for
+// namespace "x_onto" would be namespace "x"'s quad bucket
+// (cross-store corruption). The _ontoedges suffix can never
+// collide with an _onto quad bucket (the endings differ). The
+// edge's From/To are NodeKey endpoints, its Type is the
+// Predicate verbatim, and its Provenance is
+// quad.Provenance.Origin. Projection happens only on first
+// insert, so an idempotent re-put writes no record, edge, or
+// history version. Distinct quads whose projections share
+// the same (From, To, Type) share one projected edge — the
+// last FIRST-insert wins its Provenance (a re-put of an
+// earlier quad rewrites nothing); the quad records remain
+// canonical. A
+// literal quad projects no edge and no false node. Secondary
+// record indexes (declared by Register beside by_id) carry the
+// seeks: by_subject and by_object key on NodeKey endpoints
+// (object quads only for by_object), by_predicate keys on the
+// Predicate verbatim, and by_literal keys literal quads on
+// literalIndexKey. QuadsByTriple is the S3 SPO-collapse read
+// view over those indexes. Every seek returns every Status
+// verbatim (status is opaque, S8), sorted by quad ID ascending;
+// current/historical filtering is T4.
+//
 // Storage layout: each namespace owns one record bucket derived
-// from the namespace (OntoBucketName: <ns>_onto). A namespace whose
+// from the namespace (OntoBucketName: <ns>_onto) plus the edges
+// bucket EdgesNamespace(namespace) (<ns>_ontoedges). A namespace whose
 // derived bucket starts with _history_/_manifest_ would alias a
 // history or manifest bucket of another namespace, so it is
 // refused fail-closed (typed error in operations, panic in
 // Register), mirroring wiki. Index definitions are process memory
 // and must be re-declared after every restart: Register per
-// process, before any Put or Get.
+// process, before any Put, Get, or seek.
 //
 // Payload: canonical CBOR via records.EncodePayload carrying three
 // fields — id (the identity hex), quad (the canonical JSON bytes
@@ -67,21 +95,48 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	gneiss "github.com/Seinra/gneiss/v2"
+	"github.com/Seinra/gneiss/v2/edges"
 	"github.com/Seinra/gneiss/v2/history"
 	"github.com/Seinra/gneiss/v2/index"
 	"github.com/Seinra/gneiss/v2/records"
 )
 
-// IndexByID indexes quad records by their identity hex (payload id).
-const IndexByID = "by_id"
+// Index names declared by Register.
+const (
+	// IndexByID indexes quad records by their identity hex
+	// (payload id).
+	IndexByID = "by_id"
+	// IndexBySubject indexes quad records by NodeKey(Subject).
+	IndexBySubject = "by_subject"
+	// IndexByPredicate indexes quad records by Predicate
+	// verbatim.
+	IndexByPredicate = "by_predicate"
+	// IndexByObject indexes object-quad records by
+	// NodeKey(Object); literal quads index nothing here.
+	IndexByObject = "by_object"
+	// IndexByLiteral indexes literal-quad records by
+	// literalIndexKey(Predicate, Literal.Value): predicate ||
+	// NUL || hex(sha256(value)).
+	IndexByLiteral = "by_literal"
+)
 
 // ontoBucketSuffix separates the quad-record bucket a namespace
 // owns from the namespace itself.
 const ontoBucketSuffix = "_onto"
+
+// ontoEdgesSuffix separates the edges namespace a namespace
+// owns from the namespace itself. It is distinct from
+// ontoBucketSuffix, so the derivations are injective across
+// record kinds and namespaces (the wiki argument): an edges
+// namespace ends in _ontoedges, a quad bucket in _onto, and
+// the two can never be equal.
+const ontoEdgesSuffix = "_ontoedges"
 
 // Derived-bucket prefixes owned by the history substrate
 // (history.HistoryBucketName / ManifestBucketName). A namespace
@@ -109,8 +164,10 @@ var (
 	// bucket would alias a history/manifest bucket
 	// (_history_/_manifest_-prefixed derivations).
 	ErrReservedNamespace = errors.New("onto: reserved namespace")
-	// ErrFieldTooLarge refuses namespace-derived bucket names over
-	// the engine key limit before anything is read or written.
+	// ErrFieldTooLarge refuses namespace-derived bucket names and
+	// quad index keys (subject/object NodeKeys, predicate, literal
+	// key) over the engine key limit before anything is read or
+	// written.
 	ErrFieldTooLarge = errors.New("onto: field too large")
 	// ErrInvalidQuad refuses quads violating the minimal closed
 	// validation: empty Subject.ID, empty Predicate, or
@@ -196,10 +253,43 @@ func OntoBucketName(namespace string) []byte {
 	return []byte(namespace + ontoBucketSuffix)
 }
 
+// EdgesNamespace derives the edges namespace holding this
+// namespace's projected object-quad edges: namespace +
+// "_ontoedges". Consumers seek projected edges with
+// edges.Out/edges.In/edges.ByType under this name (endpoints
+// formed with NodeKey), never under the bare namespace —
+// index.BucketForType is the identity, so edges bucket
+// "x_onto" (bare namespace) would be the quad bucket of
+// namespace "x": cross-store corruption.
+func EdgesNamespace(namespace string) string {
+	return namespace + ontoEdgesSuffix
+}
+
+// NodeKey returns the universe-namespaced endpoint key for n:
+// strconv.Itoa(len(n.Universe)) + "\x00" + n.Universe + "\x00" + n.ID.
+// The length prefix makes the encoding injective for arbitrary
+// strings (parse-unambiguous): a bare Universe+"\x00"+ID would
+// collide under NUL-shift — (U="a", ID="b\x00c") and
+// (U="a\x00b", ID="c") would share one key — while here the
+// decimal length recovers Universe unambiguously and the rest
+// is ID. Endpoint identity everywhere in this package — the
+// edge projection, the by_subject/by_object indexes, and
+// QuadsByTriple — is exactly this key: two nodes sharing
+// Universe and ID are the same endpoint regardless of
+// Kind/Label, and nodes sharing only an ID string in different
+// universes ("wiki" vs "codebase") are distinct endpoints.
+// Consumers form edge seeks with it, e.g.
+// edges.Out(tx, onto.EdgesNamespace(namespace), onto.NodeKey(subjectNode)) and
+// edges.In(tx, onto.EdgesNamespace(namespace), onto.NodeKey(objectNode)).
+func NodeKey(n Node) string {
+	return strconv.Itoa(len(n.Universe)) + "\x00" + n.Universe + "\x00" + n.ID
+}
+
 // ontoBucket validates the namespace shape and derives the bucket
 // name, mirroring wiki.namespaceBuckets: the namespace itself may
-// not name substrate-owned buckets, the derived name must fit the
-// engine key limit, and it may not start with
+// not name substrate-owned buckets, both derived names (quad
+// bucket and edges namespace) must fit the engine key limit,
+// and it may not start with
 // _history_/_manifest_. Validation runs before any read or write.
 func ontoBucket(namespace string) (string, error) {
 	switch namespace {
@@ -209,7 +299,7 @@ func ontoBucket(namespace string) (string, error) {
 		return "", fmt.Errorf("%w: %s", ErrReservedNamespace, namespace)
 	}
 	bucket := string(OntoBucketName(namespace))
-	if len(bucket) > gneiss.MaxKeySize {
+	if len(bucket) > gneiss.MaxKeySize || len(EdgesNamespace(namespace)) > gneiss.MaxKeySize {
 		return "", fmt.Errorf("%w: namespace bucket name exceeds %d bytes", ErrFieldTooLarge, gneiss.MaxKeySize)
 	}
 	if strings.HasPrefix(bucket, historyBucketPrefix) || strings.HasPrefix(bucket, manifestBucketPrefix) {
@@ -218,23 +308,111 @@ func ontoBucket(namespace string) (string, error) {
 	return bucket, nil
 }
 
-// Register declares the by_id index on the onto bucket for
-// namespace. Re-declaration replaces (the normal restart path:
-// definitions are process memory). It panics on programmer error —
-// empty, reserved, or oversized namespace — mirroring
-// wiki.Register.
+// Register declares the by_id/by_subject/by_predicate/
+// by_object/by_literal indexes on the onto bucket and, via
+// edges.Register(EdgesNamespace(namespace)), the edges indexes
+// on the derived edges namespace. Re-declaration replaces (the
+// normal restart path: definitions are process memory). It
+// panics on programmer error — empty, reserved, or oversized
+// namespace — mirroring wiki.Register (ontoBucket runs first;
+// edges.Register then applies its own shape checks).
 func Register(namespace string) {
 	bucket, errValidate := ontoBucket(namespace)
 	if errValidate != nil {
 		panic(fmt.Sprintf("onto: Register: %v", errValidate))
 	}
 	index.Define(index.Definition{Name: IndexByID, Bucket: bucket, Unique: false, Extract: quadIndexExtractor})
+	index.Define(index.Definition{Name: IndexBySubject, Bucket: bucket, Unique: false, Extract: subjectIndexExtractor})
+	index.Define(index.Definition{Name: IndexByPredicate, Bucket: bucket, Unique: false, Extract: predicateIndexExtractor})
+	index.Define(index.Definition{Name: IndexByObject, Bucket: bucket, Unique: false, Extract: objectIndexExtractor})
+	index.Define(index.Definition{Name: IndexByLiteral, Bucket: bucket, Unique: false, Extract: literalIndexExtractor})
+	edges.Register(EdgesNamespace(namespace))
 }
 
 // Unregister drops every index declaration for namespace, if
-// present.
+// present, including the edges indexes on EdgesNamespace(namespace).
 func Unregister(namespace string) {
-	index.Undefine(string(OntoBucketName(namespace)), IndexByID)
+	bucket := string(OntoBucketName(namespace))
+	index.Undefine(bucket, IndexByID)
+	index.Undefine(bucket, IndexBySubject)
+	index.Undefine(bucket, IndexByPredicate)
+	index.Undefine(bucket, IndexByObject)
+	index.Undefine(bucket, IndexByLiteral)
+	edges.Unregister(EdgesNamespace(namespace))
+}
+
+func quadIndexValueOrNil(value string) []string {
+	if value == "" {
+		return nil
+	}
+	return []string{value}
+}
+
+// subjectIndexExtractor indexes NodeKey(Subject). Extractors
+// decode the payload, so mistyped rows fail at
+// seed/maintenance time like wiki.
+func subjectIndexExtractor(rec records.Record) ([]string, error) {
+	stored, errDecode := decodeQuadPayload(rec.Data)
+	if errDecode != nil {
+		return nil, errDecode
+	}
+	return quadIndexValueOrNil(NodeKey(stored.Quad.Subject)), nil
+}
+
+// predicateIndexExtractor indexes Predicate verbatim.
+func predicateIndexExtractor(rec records.Record) ([]string, error) {
+	stored, errDecode := decodeQuadPayload(rec.Data)
+	if errDecode != nil {
+		return nil, errDecode
+	}
+	return quadIndexValueOrNil(stored.Quad.Predicate), nil
+}
+
+// objectIndexExtractor indexes NodeKey(Object) for object
+// quads only; literal quads index nothing.
+func objectIndexExtractor(rec records.Record) ([]string, error) {
+	stored, errDecode := decodeQuadPayload(rec.Data)
+	if errDecode != nil {
+		return nil, errDecode
+	}
+	if stored.Quad.Object == nil {
+		return nil, nil
+	}
+	return quadIndexValueOrNil(NodeKey(*stored.Quad.Object)), nil
+}
+
+// literalIndexExtractor indexes literalIndexKey(Predicate,
+// Literal.Value) for literal quads only; object quads index
+// nothing.
+func literalIndexExtractor(rec records.Record) ([]string, error) {
+	stored, errDecode := decodeQuadPayload(rec.Data)
+	if errDecode != nil {
+		return nil, errDecode
+	}
+	if stored.Quad.Literal == nil {
+		return nil, nil
+	}
+	return []string{literalIndexKey(stored.Quad.Predicate, stored.Quad.Literal.Value)}, nil
+}
+
+// literalIndexKey encodes a (predicate, value) pair as one
+// by_literal index value: the predicate verbatim, a NUL
+// separator, then the lowercase hex SHA-256 of the value.
+//
+// The encoding is injective on (predicate, value) pairs modulo
+// SHA-256 collisions — and seeks re-check predicate and value
+// exactly on the decoded quad, so even a theoretical digest
+// collision cannot false-positive. Injectivity: the value half
+// is a fixed-width 64-char hex suffix, so the split point is
+// determined by the key's length from the right (the final 65
+// bytes are always separator + digest) even when the predicate
+// itself contains NUL bytes. Only the digest rides as the
+// index value, so values of any length — separator bytes, and
+// values over the engine key limit, included — index in
+// bounded space and round-trip through QuadsByLiteralValue.
+func literalIndexKey(predicate, value string) string {
+	valueSum := sha256.Sum256([]byte(value))
+	return predicate + "\x00" + hex.EncodeToString(valueSum[:])
 }
 
 // quadIndexExtractor indexes the payload id. Extractors decode the
@@ -264,6 +442,40 @@ func validateQuad(quad Quad) error {
 	}
 	if (quad.Object == nil) == (quad.Literal == nil) {
 		return fmt.Errorf("%w: exactly one of object/literal must be set", ErrInvalidQuad)
+	}
+	return nil
+}
+
+// validateQuadIndexKeys refuses quads whose derived index keys
+// exceed the engine key limit, before anything is read or
+// written (wiki sibling parity): subject NodeKey, predicate
+// verbatim, object NodeKey (object quads), and the literal
+// index key (literal quads) all ride as index values, so a key
+// over gneiss.MaxKeySize could only fail later inside substrate
+// index maintenance with an untyped error. Literal VALUES are
+// deliberately not checked — only their bounded digest rides
+// in the literal key. Exact-fit keys (length == MaxKeySize)
+// are accepted.
+func validateQuadIndexKeys(quad Quad) error {
+	type indexKey struct {
+		name string
+		key  string
+	}
+	indexKeys := []indexKey{
+		{"subject", NodeKey(quad.Subject)},
+		{"predicate", quad.Predicate},
+	}
+	if quad.Object != nil {
+		indexKeys = append(indexKeys, indexKey{"object", NodeKey(*quad.Object)})
+	}
+	if quad.Literal != nil {
+		indexKeys = append(indexKeys, indexKey{"literal", literalIndexKey(quad.Predicate, quad.Literal.Value)})
+	}
+	for _, derivedKey := range indexKeys {
+		if len(derivedKey.key) > gneiss.MaxKeySize {
+			return fmt.Errorf("%w: %s index key is %d bytes, limit %d",
+				ErrFieldTooLarge, derivedKey.name, len(derivedKey.key), gneiss.MaxKeySize)
+		}
 	}
 	return nil
 }
@@ -424,12 +636,24 @@ func findQuadByID(tx *gneiss.Tx, bucket, id string) (StoredQuad, bool, error) {
 }
 
 // PutQuad stores quad in namespace in the SAME tx as its index
-// rows and its history version, and returns the quad identity
-// (lowercase hex SHA-256 of the full canonical quad, S3). The put
-// is idempotent: identity is computed over the canonical quad
-// payload only (RecordedAt normalized to UTC), so re-putting the
-// same quad returns the same ID, writes no second record, and
-// preserves the first put's ingested_at. now is the store-side
+// rows, its history version, and — for object quads on first
+// insert — its projected edge (edges.Put under
+// EdgesNamespace(namespace): From/To are NodeKey endpoints,
+// Type is the Predicate verbatim, Provenance is
+// quad.Provenance.Origin; literal quads project no edge), and
+// returns the quad identity (lowercase hex SHA-256 of the full
+// canonical quad, S3). The put is idempotent: identity is
+// computed over the canonical quad payload only (RecordedAt
+// normalized to UTC), so re-putting the same quad returns the
+// same ID, writes no second record or edge and no new history
+// version, and preserves the first put's ingested_at.
+// Distinct quads projecting the same (From, To, Type) share
+// one edge — the last first-insert wins its Provenance and a
+// re-put of an earlier quad rewrites nothing; the quad
+// records remain canonical.
+// Validation and projection happen only after the
+// existing closed validation passes, so a rejected put writes
+// no record, no edge, and no index rows. now is the store-side
 // ingestion stamp (stored outside payload and identity, S5); a
 // zero now uses the current UTC instant, and a non-zero now is
 // normalized to UTC. Validation (empty Subject.ID, empty
@@ -448,6 +672,9 @@ func PutQuad(tx *gneiss.Tx, namespace string, quad Quad, now time.Time) (string,
 	if errValidate := validateQuad(quad); errValidate != nil {
 		return "", gneiss.WrapE2(op, []byte(bucket), nil, errValidate)
 	}
+	if errValidate := validateQuadIndexKeys(quad); errValidate != nil {
+		return "", gneiss.WrapE2(op, []byte(bucket), nil, errValidate)
+	}
 	canonicalJSON, errMarshal := json.Marshal(canonicalQuad(quad))
 	if errMarshal != nil {
 		return "", gneiss.WrapE2(op, []byte(bucket), nil, fmt.Errorf("%w: %v", ErrInvalidQuad, errMarshal))
@@ -458,24 +685,41 @@ func PutQuad(tx *gneiss.Tx, namespace string, quad Quad, now time.Time) (string,
 		ingestedAt = time.Now().UTC()
 	}
 	ingestedAt = ingestedAt.UTC()
-	existing, found, errFind := findQuadByID(tx, bucket, id)
+	_, found, errFind := findQuadByID(tx, bucket, id)
 	if errFind != nil {
 		return "", gneiss.WrapE2(op, []byte(bucket), []byte(id), errFind)
 	}
-	if found {
-		_ = existing // first put wins: original ingested_at preserved
-		return id, nil
-	}
-	payload, errEncode := encodeQuadPayload(id, canonicalJSON, ingestedAt)
-	if errEncode != nil {
-		return "", gneiss.WrapE2(op, []byte(bucket), []byte(id), errEncode)
-	}
-	stored, errCreate := tx.CreateRecord(bucket, payload, nil)
-	if errCreate != nil {
-		return "", gneiss.WrapE2(op, []byte(bucket), []byte(id), errCreate)
-	}
-	if _, errAppend := history.Append(tx, bucket, stored); errAppend != nil {
-		return "", gneiss.WrapE2(op, []byte(bucket), []byte(id), errAppend)
+	if !found {
+		// First put wins: the record, its history version,
+		// and (for object quads) its projected edge are
+		// written once, here. A re-put of an existing ID
+		// returns below without writing a record, an edge,
+		// or any history version.
+		payload, errEncode := encodeQuadPayload(id, canonicalJSON, ingestedAt)
+		if errEncode != nil {
+			return "", gneiss.WrapE2(op, []byte(bucket), []byte(id), errEncode)
+		}
+		stored, errCreate := tx.CreateRecord(bucket, payload, nil)
+		if errCreate != nil {
+			return "", gneiss.WrapE2(op, []byte(bucket), []byte(id), errCreate)
+		}
+		if _, errAppend := history.Append(tx, bucket, stored); errAppend != nil {
+			return "", gneiss.WrapE2(op, []byte(bucket), []byte(id), errAppend)
+		}
+		if quad.Object != nil {
+			// S4 edge projection, in the same tx as the
+			// record write above; literal quads project no
+			// edge.
+			errEdge := edges.Put(tx, EdgesNamespace(namespace), edges.Edge{
+				From:       NodeKey(quad.Subject),
+				To:         NodeKey(*quad.Object),
+				Type:       quad.Predicate,
+				Provenance: quad.Provenance.Origin,
+			})
+			if errEdge != nil {
+				return "", gneiss.WrapE2(op, []byte(bucket), []byte(id), errEdge)
+			}
+		}
 	}
 	return id, nil
 }
@@ -503,4 +747,126 @@ func GetQuad(tx *gneiss.Tx, namespace, id string) (StoredQuad, bool, error) {
 		return StoredQuad{}, false, gneiss.WrapE2(op, []byte(bucket), []byte(id), errFind)
 	}
 	return stored, found, nil
+}
+
+// seekQuads resolves one index seek to decoded quads sorted by
+// ID ascending (deterministic; seek order never leaks into
+// results). Unknown values yield an empty slice and nil error
+// (a seek miss is a verdict, not a failure). Indexes are
+// candidate generation: when keep is non-nil, a decoded quad
+// must also satisfy it exactly, so an index value can never
+// false-positive a seek. Corrupt stored payloads fail closed
+// with ErrCorruptQuad rather than being silently skipped.
+// Namespace shape is validated unconditionally, before the
+// empty/oversize fast path.
+func seekQuads(tx *gneiss.Tx, namespace, indexName, value string, keep func(Quad) bool) ([]StoredQuad, error) {
+	const op = "onto-seek-quads"
+	bucket, errValidate := ontoBucket(namespace)
+	if errValidate != nil {
+		return nil, gneiss.WrapE2(op, []byte(namespace), nil, errValidate)
+	}
+	if value == "" || len(value) > gneiss.MaxKeySize {
+		// Empty/oversize values can never have been indexed,
+		// so the honest verdict is an empty result — after
+		// declaration is verified below.
+		if _, declared := index.Lookup(bucket, indexName); !declared {
+			return nil, gneiss.WrapE2(op, []byte(bucket), []byte(indexName), index.ErrNoSuchIndex)
+		}
+		return []StoredQuad{}, nil
+	}
+	keys, errSeek := tx.SeekRecordIndex([]byte(bucket), []byte(indexName), []byte(value))
+	if errSeek != nil {
+		return nil, gneiss.WrapE2(op, []byte(bucket), []byte(indexName), errSeek)
+	}
+	out := []StoredQuad{}
+	for key := range keys {
+		rec, errGet := tx.GetRecord([]byte(bucket), append([]byte(nil), key...))
+		if errGet != nil {
+			return nil, gneiss.WrapE2(op, []byte(bucket), []byte(indexName), errGet)
+		}
+		stored, errDecode := decodeQuadPayload(rec.Data)
+		if errDecode != nil {
+			return nil, gneiss.WrapE2(op, []byte(bucket), []byte(indexName), errDecode)
+		}
+		if keep != nil && !keep(stored.Quad) {
+			continue
+		}
+		out = append(out, stored)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+// QuadsBySubject returns every stored quad whose subject
+// endpoint is subject (NodeKey identity: Universe + ID; Kind
+// and Label are ignored), sorted by ID ascending. Unknown
+// subjects return an empty slice and nil error. Every Status
+// is returned verbatim (S8). Works in a read or write tx; the
+// namespace must be Registered.
+func QuadsBySubject(tx *gneiss.Tx, namespace string, subject Node) ([]StoredQuad, error) {
+	subjectKey := NodeKey(subject)
+	return seekQuads(tx, namespace, IndexBySubject, subjectKey, func(quad Quad) bool {
+		return NodeKey(quad.Subject) == subjectKey
+	})
+}
+
+// QuadsByPredicate returns every stored quad whose Predicate
+// matches predicate verbatim (opaque here, S8), sorted by ID
+// ascending. Unknown predicates return an empty slice and nil
+// error. Works in a read or write tx; the namespace must be
+// Registered.
+func QuadsByPredicate(tx *gneiss.Tx, namespace, predicate string) ([]StoredQuad, error) {
+	return seekQuads(tx, namespace, IndexByPredicate, predicate, func(quad Quad) bool {
+		return quad.Predicate == predicate
+	})
+}
+
+// QuadsByObject returns every stored object quad whose object
+// endpoint is object (NodeKey identity: Universe + ID).
+// Literal quads never match. Sorted by ID ascending; unknown
+// objects return an empty slice and nil error. Works in a read
+// or write tx; the namespace must be Registered.
+func QuadsByObject(tx *gneiss.Tx, namespace string, object Node) ([]StoredQuad, error) {
+	objectKey := NodeKey(object)
+	return seekQuads(tx, namespace, IndexByObject, objectKey, func(quad Quad) bool {
+		return quad.Object != nil && NodeKey(*quad.Object) == objectKey
+	})
+}
+
+// QuadsByLiteralValue returns every stored literal quad whose
+// Predicate matches predicate verbatim and whose literal Value
+// matches value exactly, across all datatype/unit variants
+// (those ride in identity, never in this seek). Sorted by ID
+// ascending; unknown pairs return an empty slice and nil
+// error. Works in a read or write tx; the namespace must be
+// Registered.
+func QuadsByLiteralValue(tx *gneiss.Tx, namespace, predicate, value string) ([]StoredQuad, error) {
+	return seekQuads(tx, namespace, IndexByLiteral, literalIndexKey(predicate, value), func(quad Quad) bool {
+		return quad.Literal != nil && quad.Predicate == predicate && quad.Literal.Value == value
+	})
+}
+
+// QuadsByTriple is the S3 SPO-collapse read view: every stored
+// object quad whose subject endpoint (Universe + ID, via
+// NodeKey), Predicate, and object endpoint (Universe + ID, via
+// NodeKey) match — regardless of provenance, Kind/Label, or
+// any other payload difference that gives such quads distinct
+// identities (S3: the collapse is a view, never identity).
+// Literal quads never match. Sorted by ID ascending. Works in
+// a read or write tx; the namespace must be Registered.
+func QuadsByTriple(tx *gneiss.Tx, namespace string, subject Node, predicate string, object Node) ([]StoredQuad, error) {
+	matches, errSeek := QuadsBySubject(tx, namespace, subject)
+	if errSeek != nil {
+		return nil, errSeek
+	}
+	objectKey := NodeKey(object)
+	out := []StoredQuad{}
+	for _, stored := range matches {
+		if stored.Quad.Predicate == predicate && stored.Quad.Object != nil && NodeKey(*stored.Quad.Object) == objectKey {
+			out = append(out, stored)
+		}
+	}
+	return out, nil
 }
