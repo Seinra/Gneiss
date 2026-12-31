@@ -99,9 +99,10 @@
 // unknown, empty, or oversize ids — such ids can never have been
 // stored — after verifying the namespace is declared.
 //
-// orphan: follow-up T5 (greenfield package; projections and
-// container replacement ship as surface here, the first
-// production caller lands with Crystallize fixture adoption)
+// The T5 fixture consumer (onto/fixture_test.go, external
+// onto_test package) exercises this surface end to end against
+// real producer output — the Rule 17 orphan follow-up is
+// discharged there.
 package onto
 
 import (
