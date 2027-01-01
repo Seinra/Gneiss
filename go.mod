@@ -5,7 +5,7 @@ go 1.27
 toolchain go1.27.3
 
 require (
-	github.com/fxamacker/cbor/v2 v2.9.0
+	github.com/fxamacker/cbor/v2 v2.10.0
 	github.com/oklog/ulid v1.3.1
 	github.com/pierrec/lz4/v4 v4.2.0
 	github.com/spf13/cobra v1.10.2
